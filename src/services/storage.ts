@@ -1,0 +1,120 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import {
+  CustomTargetPoint,
+  HistoryItem,
+  MicCalibrationProfile,
+  ThemeMode,
+} from '../types';
+import { DEFAULT_CUSTOM_TARGET_POINTS } from '../dsp/targetCurves';
+
+const KEYS = {
+  THEME: '@dsppro/theme_v1',
+  MIC_CALIBRATIONS: '@dsppro/mic_calibrations_v1',
+  HISTORY: '@dsppro/history_v1',
+  CUSTOM_TARGET: '@dsppro/custom_target_v1',
+};
+
+export async function loadThemePreference(): Promise<ThemeMode> {
+  try {
+    const val = await AsyncStorage.getItem(KEYS.THEME);
+    return val === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
+export async function saveThemePreference(mode: ThemeMode): Promise<void> {
+  await AsyncStorage.setItem(KEYS.THEME, mode);
+}
+
+export async function loadMicCalibrations(): Promise<
+  Record<string, MicCalibrationProfile>
+> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.MIC_CALIBRATIONS);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveMicCalibrationProfile(
+  profile: MicCalibrationProfile,
+): Promise<Record<string, MicCalibrationProfile>> {
+  const existing = await loadMicCalibrations();
+  const updated = {
+    ...existing,
+    [profile.micId]: profile,
+  };
+  await AsyncStorage.setItem(KEYS.MIC_CALIBRATIONS, JSON.stringify(updated));
+  return updated;
+}
+
+export async function loadHistoryItems(): Promise<HistoryItem[]> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.HISTORY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function upsertHistoryItem(
+  item: HistoryItem,
+): Promise<HistoryItem[]> {
+  const existing = await loadHistoryItems();
+  const idx = existing.findIndex(x => x.id === item.id);
+  let next: HistoryItem[];
+  if (idx >= 0) {
+    next = [...existing];
+    next[idx] = item;
+  } else {
+    next = [item, ...existing];
+  }
+  await AsyncStorage.setItem(KEYS.HISTORY, JSON.stringify(next));
+  return next;
+}
+
+export async function renameHistoryItem(
+  id: string,
+  newName: string,
+): Promise<HistoryItem[]> {
+  const existing = await loadHistoryItems();
+  const trimmed = newName.trim();
+  if (!trimmed) return existing;
+  const next = existing.map(item =>
+    item.id === id ? { ...item, name: trimmed } : item,
+  );
+  await AsyncStorage.setItem(KEYS.HISTORY, JSON.stringify(next));
+  return next;
+}
+
+export async function deleteHistoryItem(id: string): Promise<HistoryItem[]> {
+  const existing = await loadHistoryItems();
+  const next = existing.filter(item => item.id !== id);
+  await AsyncStorage.setItem(KEYS.HISTORY, JSON.stringify(next));
+  return next;
+}
+
+export async function loadCustomTargetPoints(): Promise<CustomTargetPoint[]> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.CUSTOM_TARGET);
+    if (!raw) return DEFAULT_CUSTOM_TARGET_POINTS;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length >= 2
+      ? parsed
+      : DEFAULT_CUSTOM_TARGET_POINTS;
+  } catch {
+    return DEFAULT_CUSTOM_TARGET_POINTS;
+  }
+}
+
+export async function saveCustomTargetPoints(
+  points: CustomTargetPoint[],
+): Promise<void> {
+  await AsyncStorage.setItem(KEYS.CUSTOM_TARGET, JSON.stringify(points));
+}
