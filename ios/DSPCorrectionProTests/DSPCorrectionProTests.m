@@ -4,8 +4,8 @@
 #import <React/RCTLog.h>
 #import <React/RCTRootView.h>
 
-#define TIMEOUT_SECONDS 600
-#define TEXT_TO_LOOK_FOR @"Welcome to React"
+#define TIMEOUT_SECONDS 60
+#define TEXT_TO_LOOK_FOR @"Easy Auto Setup"
 
 @interface DSPCorrectionProTests : XCTestCase
 
@@ -26,7 +26,7 @@
   return NO;
 }
 
-- (void)testRendersWelcomeScreen
+- (void)testRendersAutoSetupScreen
 {
   UIViewController *vc = [[[RCTSharedApplication() delegate] window] rootViewController];
   NSDate *date = [NSDate dateWithTimeIntervalSinceNow:TIMEOUT_SECONDS];
@@ -51,6 +51,12 @@
                                     if ([view.accessibilityLabel isEqualToString:TEXT_TO_LOOK_FOR]) {
                                       return YES;
                                     }
+                                    if ([view respondsToSelector:@selector(text)]) {
+                                      NSString *txt = [(id)view text];
+                                      if ([txt isEqualToString:TEXT_TO_LOOK_FOR]) {
+                                        return YES;
+                                      }
+                                    }
                                     return NO;
                                   }];
   }
@@ -60,7 +66,7 @@
 #endif
 
   XCTAssertNil(redboxError, @"RedBox error: %@", redboxError);
-  XCTAssertTrue(foundElement, @"Couldn't find element with text '%@' in %d seconds", TEXT_TO_LOOK_FOR, TIMEOUT_SECONDS);
+  XCTAssertTrue(foundElement, @"Couldn't find DSPCorrectionPro screen title '%@' in %d seconds", TEXT_TO_LOOK_FOR, TIMEOUT_SECONDS);
 }
 
 @end

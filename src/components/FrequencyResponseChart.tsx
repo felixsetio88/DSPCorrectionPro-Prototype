@@ -71,27 +71,40 @@ export const FrequencyResponseChart: React.FC<FrequencyResponseChartProps> = ({
   const plotW = Math.max(40, width - padL - padR);
   const plotH = Math.max(40, height - padT - padB);
 
-  // Determine dynamic or fixed dB range
+  // Determine dynamic or auto-expanded dB range
   let allDb: number[] = [];
   if (rtaMode) {
     allDb = rtaMode.liveBands.map(p => p.db);
     if (rtaMode.peakHold) allDb.push(...rtaMode.peakHold.map(p => p.db));
+    if (rtaMode.snapshot) allDb.push(...rtaMode.snapshot.map(p => p.db));
+    if (rtaMode.target) allDb.push(...rtaMode.target.map(p => p.db));
   } else if (series) {
     for (const s of series) {
       for (const pt of s.points) allDb.push(pt.db);
     }
   }
 
-  const hasData = allDb.length >= 2;
+  const hasData = rtaMode
+    ? rtaMode.liveBands.length >= 2 || (rtaMode.snapshot?.length ?? 0) >= 2
+    : allDb.length >= 2;
+
   let minDb = fixedMinDb ?? 30;
   let maxDb = fixedMaxDb ?? 100;
 
-  if (fixedMinDb === undefined || fixedMaxDb === undefined) {
-    if (hasData) {
-      const lo = Math.min(...allDb);
-      const hi = Math.max(...allDb);
+  if (allDb.length >= 2) {
+    const lo = Math.min(...allDb);
+    const hi = Math.max(...allDb);
+    if (fixedMinDb === undefined || fixedMaxDb === undefined) {
       minDb = Math.max(0, Math.floor((lo - 6) / 10) * 10);
       maxDb = Math.max(minDb + 30, Math.ceil((hi + 6) / 10) * 10);
+    } else {
+      // Auto-expand ceiling/floor if calibrated high-SPL car audio (>105 dB) exceeds default bounds
+      if (hi > maxDb - 3) {
+        maxDb = Math.ceil((hi + 6) / 10) * 10;
+      }
+      if (lo < minDb) {
+        minDb = Math.max(0, Math.floor((lo - 5) / 10) * 10);
+      }
     }
   }
 
@@ -225,11 +238,13 @@ export const FrequencyResponseChart: React.FC<FrequencyResponseChartProps> = ({
             {rtaMode.style === 'bars' ? (
               rtaMode.liveBands.map((b, idx) => {
                 const xCenter = mapX(b.freqHz);
-                const nextX =
+                const spanPx =
                   idx < rtaMode.liveBands.length - 1
-                    ? mapX(rtaMode.liveBands[idx + 1].freqHz)
-                    : xCenter + 4;
-                const barW = Math.max(1.5, Math.min(12, (nextX - xCenter) * 0.76));
+                    ? mapX(rtaMode.liveBands[idx + 1].freqHz) - xCenter
+                    : idx > 0
+                    ? xCenter - mapX(rtaMode.liveBands[idx - 1].freqHz)
+                    : 6;
+                const barW = Math.max(1.5, Math.min(12, spanPx * 0.76));
                 const yTop = mapY(b.db);
                 const barH = Math.max(1, padT + plotH - yTop);
                 return (

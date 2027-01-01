@@ -40,6 +40,13 @@ export interface PdfExportResult {
   shared: boolean;
 }
 
+export interface SignalGeneratorConfig {
+  type: 'pink' | 'white' | 'sine';
+  frequencyHz: number;
+  volume: number;
+  channel?: 'stereo' | 'left' | 'right';
+}
+
 interface NativeDSPAudioEngineSpec {
   requestMicrophonePermission(): Promise<boolean>;
   getAudioRouteInfo(): Promise<AudioRouteInfo>;
@@ -86,6 +93,19 @@ function requireNativeEngine(): NativeDSPAudioEngineSpec {
   return NativeEngine;
 }
 
+// Serialized async command queue + owner tokens so tab transitions (Setup <-> RTA <-> SPL)
+// can NEVER race and stop another tab's newly started capture or signal generator!
+let activeCaptureOwner: string | null = null;
+let activeGeneratorOwner: string | null = null;
+let generatorRunningNatively = false;
+let engineOpChain: Promise<any> = Promise.resolve();
+
+function enqueueEngineOp<T>(fn: () => Promise<T>): Promise<T> {
+  const next = engineOpChain.then(fn, fn);
+  engineOpChain = next.catch(() => undefined);
+  return next;
+}
+
 export const DSPAudioEngine = {
   isAvailable(): boolean {
     return Boolean(NativeEngine);
@@ -103,50 +123,99 @@ export const DSPAudioEngine = {
     return requireNativeEngine().selectInputDevice(deviceId);
   },
 
-  async startLiveCapture(
+  /**
+   * Acquires exclusive live microphone capture for ownerId (e.g. 'setup-step2', 'rta', 'spl').
+   */
+  async acquireLiveCapture(
+    ownerId: string,
     hopSize = 2048,
   ): Promise<{ sampleRate: number; isUnprocessed: boolean }> {
-    return requireNativeEngine().startLiveCapture(hopSize);
-  },
-
-  async stopLiveCapture(): Promise<boolean> {
-    if (!NativeEngine) return false;
-    return NativeEngine.stopLiveCapture();
-  },
-
-  async startSignalGenerator(config: {
-    type: 'pink' | 'white' | 'sine';
-    frequencyHz: number;
-    volume: number;
-    channel?: 'stereo' | 'left' | 'right';
-  }): Promise<boolean> {
-    return requireNativeEngine().startSignalGenerator({
-      ...config,
-      channel: config.channel ?? 'stereo',
+    return enqueueEngineOp(async () => {
+      const res = await requireNativeEngine().startLiveCapture(hopSize);
+      activeCaptureOwner = ownerId;
+      return res;
     });
   },
 
-  async updateSignalGenerator(config: {
-    type: 'pink' | 'white' | 'sine';
-    frequencyHz: number;
-    volume: number;
-    channel?: 'stereo' | 'left' | 'right';
-  }): Promise<boolean> {
-    return requireNativeEngine().updateSignalGenerator({
-      ...config,
-      channel: config.channel ?? 'stereo',
+  /**
+   * Releases live microphone capture ONLY if ownerId still owns the stream.
+   * Prevents late unmount/blur cleanup of a previous tab from killing a newly focused tab's capture!
+   */
+  async releaseLiveCapture(ownerId: string): Promise<boolean> {
+    return enqueueEngineOp(async () => {
+      if (!NativeEngine) return false;
+      if (activeCaptureOwner !== ownerId) {
+        return false;
+      }
+      activeCaptureOwner = null;
+      return NativeEngine.stopLiveCapture();
     });
   },
 
-  async stopSignalGenerator(): Promise<boolean> {
-    if (!NativeEngine) return false;
-    return NativeEngine.stopSignalGenerator();
+  /**
+   * Starts or updates the continuous test signal generator for ownerId, automatically recovering
+   * if the native generator was stopped by an interruption or previous failure.
+   */
+  async setOwnedSignalGenerator(
+    ownerId: string,
+    config: SignalGeneratorConfig | null,
+  ): Promise<boolean> {
+    return enqueueEngineOp(async () => {
+      if (!NativeEngine) {
+        if (!config) return false;
+        throw new Error(`DSPAudioEngine native module is unavailable on ${Platform.OS}.`);
+      }
+
+      if (!config) {
+        if (activeGeneratorOwner !== ownerId && activeGeneratorOwner !== null) {
+          return false;
+        }
+        activeGeneratorOwner = null;
+        generatorRunningNatively = false;
+        return NativeEngine.stopSignalGenerator();
+      }
+
+      const fullCfg = {
+        ...config,
+        channel: config.channel ?? 'stereo',
+      };
+
+      if (generatorRunningNatively && activeGeneratorOwner === ownerId) {
+        try {
+          await NativeEngine.updateSignalGenerator(fullCfg);
+          return true;
+        } catch {
+          // Native generator stopped due to interruption; fall through to clean start
+          generatorRunningNatively = false;
+        }
+      }
+
+      await NativeEngine.startSignalGenerator(fullCfg);
+      activeGeneratorOwner = ownerId;
+      generatorRunningNatively = true;
+      return true;
+    });
+  },
+
+  async releaseSignalGenerator(ownerId: string): Promise<boolean> {
+    return DSPAudioEngine.setOwnedSignalGenerator(ownerId, null);
+  },
+
+  markStreamsInterrupted(): void {
+    activeCaptureOwner = null;
+    activeGeneratorOwner = null;
+    generatorRunningNatively = false;
   },
 
   async runSynchronizedMeasurement(
     params: SynchronizedMeasurementParams,
   ): Promise<SynchronizedMeasurementRawResult> {
-    return requireNativeEngine().runSynchronizedMeasurement(params);
+    return enqueueEngineOp(async () => {
+      activeCaptureOwner = null;
+      activeGeneratorOwner = null;
+      generatorRunningNatively = false;
+      return requireNativeEngine().runSynchronizedMeasurement(params);
+    });
   },
 
   async pickCalibrationFile(): Promise<PickedCalibrationFile> {
@@ -177,6 +246,9 @@ export const DSPAudioEngine = {
     listener: (err: { message: string }) => void,
   ): EmitterSubscription | null {
     if (!emitter) return null;
-    return emitter.addListener('onAudioError', listener);
+    return emitter.addListener('onAudioError', err => {
+      DSPAudioEngine.markStreamsInterrupted();
+      listener(err);
+    });
   },
 };

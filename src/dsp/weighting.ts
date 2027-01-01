@@ -59,10 +59,6 @@ interface BiquadState {
   z2: number;
 }
 
-/**
- * Bilinear transform of a 2nd-order analog High-Pass section with repeated real pole at fPoleHz:
- * H_a(s) = s^2 / (s + w_p)^2
- */
 function designDoublePoleHighPass(fPoleHz: number, sampleRate: number): BiquadSection {
   const K = Math.tan((Math.PI * Math.min(fPoleHz, sampleRate * 0.45)) / sampleRate);
   const norm = 1.0 / ((1.0 + K) * (1.0 + K));
@@ -70,15 +66,11 @@ function designDoublePoleHighPass(fPoleHz: number, sampleRate: number): BiquadSe
     b0: norm,
     b1: -2.0 * norm,
     b2: norm,
-    a1: (2.0 * (K * K - 1.0)) * norm,
-    a2: ((1.0 - K) * (1.0 - K)) * norm,
+    a1: 2.0 * (K * K - 1.0) * norm,
+    a2: (1.0 - K) * (1.0 - K) * norm,
   };
 }
 
-/**
- * Bilinear transform of a 2nd-order analog Low-Pass section with repeated real pole at fPoleHz:
- * H_a(s) = w_p^2 / (s + w_p)^2
- */
 function designDoublePoleLowPass(fPoleHz: number, sampleRate: number): BiquadSection {
   const clampedF = Math.min(fPoleHz, sampleRate * 0.46);
   const K = Math.tan((Math.PI * clampedF) / sampleRate);
@@ -88,15 +80,11 @@ function designDoublePoleLowPass(fPoleHz: number, sampleRate: number): BiquadSec
     b0: K2 * norm,
     b1: 2.0 * K2 * norm,
     b2: K2 * norm,
-    a1: (2.0 * (K2 - 1.0)) * norm,
-    a2: ((1.0 - K) * (1.0 - K)) * norm,
+    a1: 2.0 * (K2 - 1.0) * norm,
+    a2: (1.0 - K) * (1.0 - K) * norm,
   };
 }
 
-/**
- * Bilinear transform of two distinct real high-pass poles (f2, f3) used in A-weighting:
- * H_a(s) = s^2 / ((s + w_2)(s + w_3))
- */
 function designTwoRealPolesHighPass(
   fPoleAHz: number,
   fPoleBHz: number,
@@ -111,7 +99,7 @@ function designTwoRealPolesHighPass(
     b1: -2.0 * invA0,
     b2: invA0,
     a1: (2.0 * Ka * Kb - 2.0) * invA0,
-    a2: ((1.0 - Ka) * (1.0 - Kb)) * invA0,
+    a2: (1.0 - Ka) * (1.0 - Kb) * invA0,
   };
 }
 
@@ -156,7 +144,6 @@ export function designWeightingFilterCascade(
     sections.push(designTwoRealPolesHighPass(F2, F3, sampleRate));
   }
 
-  // Normalize exact 0.00 dB gain at 1000 Hz reference per IEC 61672-1
   const mag1k = evaluateCascadeMagAtFreq(sections, 1000.0, sampleRate);
   if (mag1k > 1e-12 && sections.length > 0) {
     const g = 1.0 / mag1k;
@@ -176,6 +163,7 @@ export interface SplFrameReading {
   maxDb: number;
   leqDb: number;
   peakDb: number;
+  weightedDbfs: number;
   rawDbfs: number;
   isClipping: boolean;
 }
@@ -192,6 +180,7 @@ export class SplRealtimeProcessor {
 
   private expMeanSquare = 0;
   private initialized = false;
+  private processedSamples = 0;
   private minDb = Infinity;
   private maxDb = -Infinity;
   private peakDb = -Infinity;
@@ -217,9 +206,19 @@ export class SplRealtimeProcessor {
     this.weighting = weighting;
     this.response = response;
 
-    if (rateChanged || weightChanged || (weighting !== 'Z' && this.sections.length === 0)) {
+    if (
+      rateChanged ||
+      weightChanged ||
+      (weighting !== 'Z' && this.sections.length === 0)
+    ) {
       this.sections = designWeightingFilterCascade(weighting, sampleRate);
       this.states = this.sections.map(() => ({ z1: 0, z2: 0 }));
+      if (rateChanged || weightChanged) {
+        // Clear old weighting's integrated energy so switching Z -> A does not decay slowly from old bass level
+        this.expMeanSquare = 0;
+        this.initialized = false;
+        this.processedSamples = 0;
+      }
     }
   }
 
@@ -229,6 +228,7 @@ export class SplRealtimeProcessor {
     this.peakDb = -Infinity;
     this.leqEnergySum = 0;
     this.leqSampleCount = 0;
+    this.processedSamples = 0;
   }
 
   clearPeak(): void {
@@ -237,8 +237,6 @@ export class SplRealtimeProcessor {
 
   /**
    * Processes a block of mono Float32 PCM samples and returns updated SPL metrics.
-   * @param samples Mono Float32 PCM frame in [-1, 1]
-   * @param totalOffsetDb Total calibration offset added to dBFS (e.g. NOMINAL_DBFS_TO_SPL_OFFSET_DB + userOffsetDb + cal1kOffsetDb)
    */
   processBlock(samples: Float32Array, totalOffsetDb: number): SplFrameReading {
     const n = samples.length;
@@ -249,12 +247,12 @@ export class SplRealtimeProcessor {
         maxDb: 0,
         leqDb: 0,
         peakDb: 0,
+        weightedDbfs: -120,
         rawDbfs: -120,
         isClipping: false,
       };
     }
 
-    // Remove block DC bias only if Z-weighting (A and C high-pass filters already reject DC)
     let dc = 0;
     if (this.weighting === 'Z') {
       for (let i = 0; i < n; i++) dc += samples[i];
@@ -274,16 +272,15 @@ export class SplRealtimeProcessor {
     let maxAbsRaw = 0;
     let maxInstantWeightedSq = 0;
     let blockWeightedSqSum = 0;
-    let ems = this.expMeanSquare;
 
-    // Seed exponential integrator with first sample energy if uninitialized
+    // First run samples through the IIR weighting cascade
+    const weightedSqBuf = new Float64Array(n);
     for (let i = 0; i < n; i++) {
       const raw = samples[i] - dc;
       const absR = Math.abs(raw);
       if (absR > maxAbsRaw) maxAbsRaw = absR;
       rawSqSum += raw * raw;
 
-      // Direct Form II Transposed biquad cascade
       let y = raw;
       for (let sIdx = 0; sIdx < this.sections.length; sIdx++) {
         const sec = this.sections[sIdx];
@@ -295,23 +292,36 @@ export class SplRealtimeProcessor {
       }
 
       const ySq = y * y;
+      weightedSqBuf[i] = ySq;
       blockWeightedSqSum += ySq;
       if (ySq > maxInstantWeightedSq) {
         maxInstantWeightedSq = ySq;
       }
+    }
 
-      if (!this.initialized) {
-        ems = ySq;
-        this.initialized = true;
-      } else {
+    let ems = this.expMeanSquare;
+    // Seed exponential integrator only once non-zero signal arrives (avoids startup zero-padding bias)
+    if (!this.initialized && blockWeightedSqSum > 0) {
+      ems = blockWeightedSqSum / n;
+      this.initialized = true;
+    }
+
+    if (this.initialized) {
+      for (let i = 0; i < n; i++) {
+        const ySq = weightedSqBuf[i];
         const alpha = ySq > ems ? alphaRise : alphaDecay;
         ems += alpha * (ySq - ems);
       }
     }
 
     this.expMeanSquare = ems;
-    this.leqEnergySum += blockWeightedSqSum;
-    this.leqSampleCount += n;
+    this.processedSamples += n;
+
+    // Ignore leading hardware warmup all-zero blocks before accumulating Leq or latching minDb
+    if (this.initialized) {
+      this.leqEnergySum += blockWeightedSqSum;
+      this.leqSampleCount += n;
+    }
 
     const floorPower = 1e-12; // -120 dBFS floor
     const currentDbfs = 10.0 * Math.log10(Math.max(floorPower, ems));
@@ -321,25 +331,34 @@ export class SplRealtimeProcessor {
       Math.log10(
         Math.max(floorPower, this.leqEnergySum / Math.max(1, this.leqSampleCount)),
       );
-    // True instantaneous peak (0 dBFS peak sine = +3.01 dB above RMS)
-    const blockPeakSpl =
-      10.0 * Math.log10(Math.max(floorPower, maxInstantWeightedSq * 0.5)) +
-      totalOffsetDb;
+
+    // True instantaneous IEC 61672 L_peak: 0 dBFS peak (|y| = 1.0) = totalOffsetDb (+3.01 dB above sine RMS)
+    const blockPeakSpl = Math.max(
+      0,
+      10.0 * Math.log10(Math.max(floorPower, maxInstantWeightedSq)) + totalOffsetDb,
+    );
 
     const currentSpl = Math.max(0, currentDbfs + totalOffsetDb);
     const leqSpl = Math.max(0, leqDbfs + totalOffsetDb);
 
-    if (currentSpl < this.minDb) this.minDb = currentSpl;
-    if (currentSpl > this.maxDb) this.maxDb = currentSpl;
-    if (currentSpl > this.peakDb) this.peakDb = currentSpl;
-    if (blockPeakSpl > this.peakDb) this.peakDb = blockPeakSpl;
+    // Wait 120 ms of valid non-zero audio for biquad & hardware ADC warmup before latching minDb/maxDb
+    const warmupThresholdSamples = Math.round(sr * 0.12);
+    if (this.initialized && this.processedSamples >= warmupThresholdSamples) {
+      if (currentSpl < this.minDb) this.minDb = currentSpl;
+      if (currentSpl > this.maxDb) this.maxDb = currentSpl;
+    }
+    if (this.initialized) {
+      if (currentSpl > this.peakDb) this.peakDb = currentSpl;
+      if (blockPeakSpl > this.peakDb) this.peakDb = blockPeakSpl;
+    }
 
     return {
       currentDb: currentSpl,
       minDb: Number.isFinite(this.minDb) ? this.minDb : currentSpl,
       maxDb: Number.isFinite(this.maxDb) ? this.maxDb : currentSpl,
       leqDb: leqSpl,
-      peakDb: Number.isFinite(this.peakDb) ? this.peakDb : currentSpl,
+      peakDb: Number.isFinite(this.peakDb) ? this.peakDb : Math.max(currentSpl, blockPeakSpl),
+      weightedDbfs: currentDbfs,
       rawDbfs,
       isClipping: maxAbsRaw >= 0.995,
     };

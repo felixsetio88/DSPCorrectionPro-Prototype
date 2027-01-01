@@ -112,6 +112,11 @@ export interface EqOptimizationOptions {
   stepDb?: number;
   hasSubwoofer?: boolean;
   previousCumulativeBands?: EqBandSetting[];
+  /**
+   * Optional locked target reference level (dB) from Pass 1 so multi-pass tuning
+   * never ratchets the target downward or mismatches Pass 1 Before vs Pass 2/3 Target on graphs.
+   */
+  lockedReferenceLevelDb?: number;
 }
 
 export interface EqOptimizationResult {
@@ -124,10 +129,20 @@ export interface EqOptimizationResult {
   referenceLevelDb: number;
 }
 
+function computeTrueMedian(sortedVals: number[]): number {
+  const n = sortedVals.length;
+  if (n === 0) return 0;
+  const mid = Math.floor(n / 2);
+  return n % 2 === 1
+    ? sortedVals[mid]
+    : 0.5 * (sortedVals[mid - 1] + sortedVals[mid]);
+}
+
 /**
  * Computes optimal head-unit graphic EQ boost/cut values to match the measured sweep
  * response to the selected Target Curve, accounting for overlapping biquad filter skirts
- * across adjacent bands and enforcing safe amplifier headroom limits.
+ * across adjacent bands, preserving locked reference level across multi-pass tuning,
+ * and enforcing safe amplifier headroom limits.
  */
 export function solveHeadUnitEqCorrection(
   measuredCurve: FrequencyCurvePoint[],
@@ -145,8 +160,8 @@ export function solveHeadUnitEqCorrection(
     .filter(f => Number.isFinite(f) && f >= 16 && f <= 20000)
     .sort((a, b) => a - b);
 
-  // Align target curve reference level to midrange (180 Hz - 3500 Hz)
-  // with slight cut-preference (+1.0 dB reference bias) to tame cabin peaks cleanly without clipping
+  // Compute unbiased 50th-percentile midrange level (180 Hz - 3500 Hz), or reuse Pass 1's lockedReferenceLevelDb
+  // if the user didn't change master volume > 8 dB between passes
   const midDiffs: number[] = [];
   for (const pt of measuredCurve) {
     if (pt.freqHz >= 180 && pt.freqHz <= 3500) {
@@ -155,22 +170,29 @@ export function solveHeadUnitEqCorrection(
     }
   }
   midDiffs.sort((a, b) => a - b);
-  const medianMidLevel =
+  const currentMidMedian =
     midDiffs.length > 0
-      ? midDiffs[Math.floor(midDiffs.length * 0.42)]
+      ? computeTrueMedian(midDiffs)
       : measuredCurve.reduce((s, p) => s + p.db, 0) / Math.max(1, measuredCurve.length);
+
+  // Use lockedReferenceLevelDb on Passes 2-3 unless head-unit master volume was changed dramatically (> 8 dB)
+  const referenceLevel =
+    typeof options.lockedReferenceLevelDb === 'number' &&
+    Number.isFinite(options.lockedReferenceLevelDb) &&
+    Math.abs(currentMidMedian - options.lockedReferenceLevelDb) <= 8.0
+      ? options.lockedReferenceLevelDb
+      : currentMidMedian;
 
   const targetCurveAligned: FrequencyCurvePoint[] = measuredCurve.map(pt => ({
     freqHz: pt.freqHz,
     db: Number(
       (
         evaluateTargetCurveDb(targetCurveId, pt.freqHz, customTargetPoints) +
-        medianMidLevel
+        referenceLevel
       ).toFixed(2),
     ),
   }));
 
-  // Active optimization band range: avoid boosting sub-bass below 45 Hz if no subwoofer is installed
   const minOptimizeHz = hasSubwoofer ? 25 : 50;
   const maxOptimizeHz = 16500;
 
@@ -179,15 +201,13 @@ export function solveHeadUnitEqCorrection(
   const weights = gridFreqs.map(f => {
     if (f < minOptimizeHz) return hasSubwoofer ? 0.4 : 0.1;
     if (f > maxOptimizeHz) return 0.35;
-    if (f >= 100 && f <= 5000) return 1.25; // Vocal & staging critical region
+    if (f >= 100 && f <= 5000) return 1.25;
     return 1.0;
   });
 
   const m = cleanFreqs.length;
   const qs = computeBandQs(cleanFreqs);
 
-  // Precompute normalized unit-gain filter shape basis matrix B[gridIdx][bandIdx]
-  // Using unit-gain (+1 dB) shape approximation refined by exact RBJ biquad evaluation!
   const basis: Float64Array[] = cleanFreqs.map((fc, k) => {
     const col = new Float64Array(gridFreqs.length);
     for (let i = 0; i < gridFreqs.length; i++) {
@@ -204,14 +224,12 @@ export function solveHeadUnitEqCorrection(
     }
   }
 
-  // Projected coordinate descent over exact RBJ biquad cascade with smoothness regularization
   const lambdaL2 = 0.35;
   const lambdaSmooth = 0.45;
   const iterations = 28;
 
   for (let iter = 0; iter < iterations; iter++) {
     for (let k = 0; k < m; k++) {
-      // Compute residual excluding band k using exact RBJ biquad evaluation
       const col = basis[k];
       let num = 0;
       let den = lambdaL2;
@@ -220,7 +238,7 @@ export function solveHeadUnitEqCorrection(
         let otherEq = 0;
         for (let j = 0; j < m; j++) {
           if (j !== k && Math.abs(gains[j]) > 1e-3) {
-            otherEq += col === basis[j] ? 0 : basis[j][i] * gains[j];
+            otherEq += basis[j][i] * gains[j];
           }
         }
         const resid = desiredDelta[i] - otherEq;
@@ -229,7 +247,6 @@ export function solveHeadUnitEqCorrection(
         den += w * col[i] * col[i];
       }
 
-      // Smoothness penalty against adjacent bands to avoid comb-like jagged EQ settings
       if (k > 0) {
         num += lambdaSmooth * gains[k - 1];
         den += lambdaSmooth;
@@ -240,12 +257,9 @@ export function solveHeadUnitEqCorrection(
       }
 
       let rawGain = num / Math.max(1e-6, den);
-
-      // Protect woofer excursion when no subwoofer is present
       const localMaxBoost = !hasSubwoofer && cleanFreqs[k] < 65 ? 1.5 : maxBoostDb;
       rawGain = Math.max(maxCutDb, Math.min(localMaxBoost, rawGain));
 
-      // Also ensure cumulative gain across multi-pass tuning remains within head-unit range [-12, +9 dB]
       const prevCum = prevMap.get(cleanFreqs[k]) ?? 0;
       if (prevCum + rawGain > 9.0) rawGain = 9.0 - prevCum;
       if (prevCum + rawGain < -12.0) rawGain = -12.0 - prevCum;
@@ -254,7 +268,6 @@ export function solveHeadUnitEqCorrection(
     }
   }
 
-  // Quantize to head-unit step size (e.g. 0.5 dB)
   const incrementalBands: EqBandSetting[] = cleanFreqs.map((fc, k) => {
     const qGain = Math.round(gains[k] / stepDb) * stepDb;
     const cleanGain = Object.is(qGain, -0) ? 0 : Number(qGain.toFixed(2));
@@ -275,14 +288,12 @@ export function solveHeadUnitEqCorrection(
     };
   });
 
-  // Compute exact Projected After response using full RBJ biquad evaluation of incrementalBands
   const eqDeltaCurve = evaluateEqCascadeAtGrid(gridFreqs, incrementalBands, qs);
   const projectedAfterCurve: FrequencyCurvePoint[] = measuredCurve.map((pt, i) => ({
     freqHz: pt.freqHz,
     db: Number((pt.db + eqDeltaCurve[i]).toFixed(2)),
   }));
 
-  // Compute RMS error in active tuning band [minOptimizeHz, maxOptimizeHz]
   let errSqBefore = 0;
   let errSqAfter = 0;
   let errCount = 0;
@@ -310,6 +321,6 @@ export function solveHeadUnitEqCorrection(
     cumulativeBands,
     rmsErrorBeforeDb,
     rmsErrorProjectedDb,
-    referenceLevelDb: Number(medianMidLevel.toFixed(1)),
+    referenceLevelDb: Number(referenceLevel.toFixed(2)),
   };
 }

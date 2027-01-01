@@ -10,6 +10,7 @@ import android.database.Cursor
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -47,8 +48,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
@@ -70,7 +73,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
     // Live capture thread state
     private val isCapturing = AtomicBoolean(false)
-    private var captureThread: Thread? = null
+    @Volatile private var captureThread: Thread? = null
     @Volatile private var activeAudioRecord: AudioRecord? = null
 
     // Continuous signal generator state
@@ -83,10 +86,26 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
     private val isGenerating = AtomicBoolean(false)
     private val generatorParams = AtomicReference(GeneratorParams("pink", 1000.0, 0.5, "stereo"))
-    private var generatorThread: Thread? = null
+    @Volatile private var generatorThread: Thread? = null
+    @Volatile private var activeGeneratorTrack: AudioTrack? = null
 
     // Synchronized measurement lock
     private val isMeasuring = AtomicBoolean(false)
+
+    // AudioFocus handling for phone calls / system audio interruptions
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
+            focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+        ) {
+            val wasActive = isCapturing.get() || isGenerating.get()
+            stopLiveCaptureInternal()
+            stopSignalGeneratorInternal()
+            if (wasActive) {
+                emitError("Audio interrupted by system or incoming call. Re-focus tab to resume.")
+            }
+        }
+    }
 
     // Pending permission & file picker promises
     private var pendingPermissionPromise: Promise? = null
@@ -94,6 +113,14 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            // Re-bind live AudioRecord if an external mic was just plugged in and no manual override was set
+            activeAudioRecord?.let { rec ->
+                resolveActiveInputDevice()?.let { target ->
+                    try {
+                        rec.setPreferredDevice(target)
+                    } catch (_: Exception) {}
+                }
+            }
             emitRouteChange()
         }
 
@@ -103,6 +130,11 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                 if (removedDevices.any { it.id == currentPref }) {
                     preferredInputDeviceId = null
                 }
+            }
+            activeAudioRecord?.let { rec ->
+                try {
+                    rec.setPreferredDevice(resolveActiveInputDevice())
+                } catch (_: Exception) {}
             }
             emitRouteChange()
         }
@@ -155,12 +187,12 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
     override fun getName(): String = NAME
 
     @ReactMethod
-    fun addListener(eventName: String) {
+    fun addListener(@Suppress("UNUSED_PARAMETER") eventName: String) {
         // Required for React Native NativeEventEmitter
     }
 
     @ReactMethod
-    fun removeListeners(count: Int) {
+    fun removeListeners(@Suppress("UNUSED_PARAMETER") count: Int) {
         // Required for React Native NativeEventEmitter
     }
 
@@ -182,6 +214,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
+        pendingPermissionPromise?.resolve(false)
         pendingPermissionPromise = promise
         val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT)
@@ -232,7 +265,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
             val rec = activeAudioRecord
             if (rec != null) {
-                val targetDevice = resolvePreferredInputDevice()
+                val targetDevice = resolveActiveInputDevice()
                 rec.setPreferredDevice(targetDevice)
             }
 
@@ -258,10 +291,11 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
         }
 
         stopLiveCaptureInternal()
+        requestAudioFocusIfNeeded()
 
-        val sampleRate = resolveHardwareSampleRate()
+        val preferredRate = resolveHardwareSampleRate()
         val safeHop = max(512, min(8192, hopSize))
-        val (record, usedUnprocessed) = createBestAudioRecord(sampleRate, safeHop * 4)
+        val (record, usedUnprocessed) = createBestAudioRecordWithFallback(preferredRate, safeHop * 4)
             ?: run {
                 promise.reject(
                     "AUDIO_RECORD_INIT_FAILED",
@@ -270,9 +304,11 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                 return
             }
 
-        val targetInput = resolvePreferredInputDevice()
+        val targetInput = resolveActiveInputDevice()
         if (targetInput != null) {
-            record.setPreferredDevice(targetInput)
+            try {
+                record.setPreferredDevice(targetInput)
+            } catch (_: Exception) {}
         }
 
         activeAudioRecord = record
@@ -292,6 +328,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
                 while (isCapturing.get()) {
                     var offset = 0
+                    var stalled = false
                     while (offset < safeHop && isCapturing.get()) {
                         val read = record.read(
                             floatBuf,
@@ -302,8 +339,16 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                         if (read > 0) {
                             offset += read
                         } else {
+                            stalled = true
                             break
                         }
+                    }
+
+                    if (stalled) {
+                        if (isCapturing.get()) {
+                            emitError("Microphone stream ended or USB device disconnected.")
+                        }
+                        break
                     }
 
                     if (offset == safeHop && isCapturing.get()) {
@@ -326,17 +371,22 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                     }
                 }
             } catch (e: Exception) {
-                emitError("Audio capture interrupted: ${e.message}")
+                if (isCapturing.get()) {
+                    emitError("Audio capture interrupted: ${e.message}")
+                }
             } finally {
+                isCapturing.set(false)
+                if (activeAudioRecord === record) {
+                    activeAudioRecord = null
+                }
                 try {
                     if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                         record.stop()
                     }
                 } catch (_: Exception) {}
-                record.release()
-                if (activeAudioRecord === record) {
-                    activeAudioRecord = null
-                }
+                try {
+                    record.release()
+                } catch (_: Exception) {}
             }
         }, "DSPLiveCaptureThread").also { it.start() }
 
@@ -350,15 +400,28 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun stopLiveCapture(promise: Promise) {
         stopLiveCaptureInternal()
+        abandonAudioFocusIfIdle()
         promise.resolve(true)
     }
 
+    @Synchronized
     private fun stopLiveCaptureInternal() {
         isCapturing.set(false)
-        captureThread?.let { thread ->
+        // Stop AudioRecord BEFORE joining so READ_BLOCKING unblocks immediately without stalling 500ms
+        val rec = activeAudioRecord
+        if (rec != null) {
             try {
-                thread.join(500)
-            } catch (_: InterruptedException) {}
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    rec.stop()
+                }
+            } catch (_: Exception) {}
+        }
+        captureThread?.let { thread ->
+            if (thread !== Thread.currentThread()) {
+                try {
+                    thread.join(800)
+                } catch (_: InterruptedException) {}
+            }
         }
         captureThread = null
     }
@@ -379,10 +442,13 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
             )
         )
 
-        if (isGenerating.get()) {
+        if (isGenerating.get() && activeGeneratorTrack != null) {
             promise.resolve(true)
             return
         }
+
+        stopSignalGeneratorInternal()
+        requestAudioFocusIfNeeded()
 
         val sampleRate = resolveHardwareSampleRate()
         val framesPerChunk = 1024
@@ -421,12 +487,13 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
+        activeGeneratorTrack = track
         isGenerating.set(true)
+
         generatorThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val stereoBuf = FloatArray(framesPerChunk * 2)
 
-            // Paul Kellet refined 7-state pink noise filter states
             var b0 = 0.0
             var b1 = 0.0
             var b2 = 0.0
@@ -435,7 +502,6 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
             var b5 = 0.0
             var b6 = 0.0
 
-            // Xorshift64* PRNG state
             var rngState = System.nanoTime() or 1L
             var phase = 0.0
             var smoothedGain = 0.0
@@ -470,7 +536,6 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                                 s
                             }
                             else -> {
-                                // Paul Kellet pink noise (-3 dB/octave, +/-0.05 dB accuracy)
                                 val white = nextWhite()
                                 b0 = 0.99886 * b0 + white * 0.0555179
                                 b1 = 0.99332 * b1 + white * 0.0750759
@@ -489,16 +554,23 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                         stereoBuf[i * 2 + 1] = if (rightOn) scaled else 0f
                     }
 
-                    track.write(stereoBuf, 0, stereoBuf.size, AudioTrack.WRITE_BLOCKING)
+                    val written = track.write(stereoBuf, 0, stereoBuf.size, AudioTrack.WRITE_BLOCKING)
+                    if (written <= 0) break
                 }
             } catch (_: Exception) {
             } finally {
+                isGenerating.set(false)
+                if (activeGeneratorTrack === track) {
+                    activeGeneratorTrack = null
+                }
                 try {
                     track.pause()
                     track.flush()
                     track.stop()
                 } catch (_: Exception) {}
-                track.release()
+                try {
+                    track.release()
+                } catch (_: Exception) {}
             }
         }, "DSPSignalGeneratorThread").also { it.start() }
 
@@ -507,6 +579,10 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun updateSignalGenerator(config: ReadableMap, promise: Promise) {
+        if (!isGenerating.get() || activeGeneratorTrack == null) {
+            promise.reject("GEN_NOT_RUNNING", "Signal generator is not currently running.")
+            return
+        }
         val current = generatorParams.get()
         val type = config.getString("type") ?: current.type
         val freq = if (config.hasKey("frequencyHz")) config.getDouble("frequencyHz") else current.frequencyHz
@@ -527,15 +603,27 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun stopSignalGenerator(promise: Promise) {
         stopSignalGeneratorInternal()
+        abandonAudioFocusIfIdle()
         promise.resolve(true)
     }
 
+    @Synchronized
     private fun stopSignalGeneratorInternal() {
         isGenerating.set(false)
-        generatorThread?.let { thread ->
+        // Pause/flush/stop AudioTrack BEFORE joining so WRITE_BLOCKING unblocks immediately
+        activeGeneratorTrack?.let { trk ->
             try {
-                thread.join(500)
-            } catch (_: InterruptedException) {}
+                trk.pause()
+                trk.flush()
+                trk.stop()
+            } catch (_: Exception) {}
+        }
+        generatorThread?.let { thread ->
+            if (thread !== Thread.currentThread()) {
+                try {
+                    thread.join(800)
+                } catch (_: InterruptedException) {}
+            }
         }
         generatorThread = null
     }
@@ -553,9 +641,9 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
-        // Pause background live capture and generator during deterministic full-duplex measurement
         stopLiveCaptureInternal()
         stopSignalGeneratorInternal()
+        requestAudioFocusIfNeeded()
 
         Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -563,31 +651,41 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                 val leftB64 = params.getString("stimulusLeftBase64")
                     ?: throw IllegalArgumentException("Missing stimulusLeftBase64")
                 val rightB64 = params.getString("stimulusRightBase64") ?: leftB64
-                val requestedRate = if (params.hasKey("sampleRate")) params.getInt("sampleRate") else resolveHardwareSampleRate()
+                val requestedRate = if (params.hasKey("sampleRate") && params.getInt("sampleRate") > 0) {
+                    params.getInt("sampleRate")
+                } else {
+                    resolveHardwareSampleRate()
+                }
                 val preRollMs = if (params.hasKey("preRollMs")) params.getInt("preRollMs") else 250
                 val postRollMs = if (params.hasKey("postRollMs")) params.getInt("postRollMs") else 450
 
-                val leftSamples = decodeBase64Float32(leftB64)
-                val rightSamples = decodeBase64Float32(rightB64)
-                val stimFrames = min(leftSamples.size, rightSamples.size)
-                if (stimFrames <= 0) {
+                val rawLeftSamples = decodeBase64Float32(leftB64)
+                val rawRightSamples = decodeBase64Float32(rightB64)
+                val rawStimFrames = min(rawLeftSamples.size, rawRightSamples.size)
+                if (rawStimFrames <= 0) {
                     throw IllegalArgumentException("Stimulus buffer is empty.")
                 }
 
-                val preRollFrames = max(512, (requestedRate * preRollMs) / 1000)
-                val postRollFrames = max(512, (requestedRate * postRollMs) / 1000)
-                val totalRecordFrames = preRollFrames + stimFrames + postRollFrames
-
-                val (record, _) = createBestAudioRecord(requestedRate, 8192)
-                    ?: throw IllegalStateException("Unable to open hardware AudioRecord at $requestedRate Hz.")
+                val (record, _) = createBestAudioRecordWithFallback(requestedRate, 8192)
+                    ?: throw IllegalStateException("Unable to open hardware AudioRecord.")
 
                 val actualSampleRate = record.sampleRate
-                val targetInput = resolvePreferredInputDevice()
+                val targetInput = resolveActiveInputDevice()
                 if (targetInput != null) {
-                    record.setPreferredDevice(targetInput)
+                    try {
+                        record.setPreferredDevice(targetInput)
+                    } catch (_: Exception) {}
                 }
 
-                // Interleave stereo stimulus
+                // Resample stimulus with 4-point Catmull-Rom cubic interpolation if hardware rate differs from requestedRate
+                val leftSamples = resampleFloatArray(rawLeftSamples, rawStimFrames, requestedRate, actualSampleRate)
+                val rightSamples = resampleFloatArray(rawRightSamples, rawStimFrames, requestedRate, actualSampleRate)
+                val stimFrames = min(leftSamples.size, rightSamples.size)
+
+                val preRollFrames = max(512, (actualSampleRate * preRollMs) / 1000)
+                val postRollFrames = max(512, (actualSampleRate * postRollMs) / 1000)
+                val totalRecordFrames = preRollFrames + stimFrames + postRollFrames
+
                 val interleaved = FloatArray(stimFrames * 2)
                 for (i in 0 until stimFrames) {
                     interleaved[i * 2] = leftSamples[i]
@@ -624,8 +722,6 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                 val recorded = FloatArray(totalRecordFrames)
                 var recordedFrames = 0
                 var clippedCount = 0
-                val playbackStartNano = AtomicReference(0L)
-                val firstCaptureAfterPlayNano = AtomicReference(0L)
 
                 try {
                     record.startRecording()
@@ -655,9 +751,8 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
                         try {
                             track.play()
-                            playbackStartNano.set(System.nanoTime())
                             var writtenFloats = 0
-                            val writeStep = 2048 // 1024 stereo frames
+                            val writeStep = 2048
                             while (writtenFloats < interleaved.size) {
                                 val count = min(writeStep, interleaved.size - writtenFloats)
                                 val w = track.write(interleaved, writtenFloats, count, AudioTrack.WRITE_BLOCKING)
@@ -676,9 +771,6 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                         val toRead = min(chunk.size, totalRecordFrames - recordedFrames)
                         val read = record.read(chunk, 0, toRead, AudioRecord.READ_BLOCKING)
                         if (read <= 0) break
-                        if (playbackStartNano.get() > 0L && firstCaptureAfterPlayNano.get() == 0L) {
-                            firstCaptureAfterPlayNano.set(System.nanoTime())
-                        }
                         for (i in 0 until read) {
                             val s = chunk[i]
                             if (abs(s) >= 0.999f) clippedCount++
@@ -687,18 +779,15 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                         recordedFrames += read
                     }
 
-                    playThread.join(3000)
+                    playThread.join(4000)
                     playError.get()?.let { throw it }
 
-                    // Estimate hardware output latency via AudioTimestamp when supported
                     val ts = AudioTimestamp()
+                    val framesPerBufferStr = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)
+                    val framesPerBuf = framesPerBufferStr?.toIntOrNull() ?: 256
                     val estLatencyMs = if (track.getTimestamp(ts) && ts.framePosition > 0) {
-                        val framesPerBufferStr = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)
-                        val framesPerBuf = framesPerBufferStr?.toIntOrNull() ?: 256
                         (framesPerBuf.toDouble() * 2.0 / actualSampleRate.toDouble()) * 1000.0
                     } else {
-                        val framesPerBufferStr = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)
-                        val framesPerBuf = framesPerBufferStr?.toIntOrNull() ?: 256
                         (framesPerBuf.toDouble() * 2.5 / actualSampleRate.toDouble()) * 1000.0
                     }
 
@@ -735,6 +824,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                 promise.reject("MEASUREMENT_FAILED", e.message ?: "Acoustic measurement failed", e)
             } finally {
                 isMeasuring.set(false)
+                abandonAudioFocusIfIdle()
             }
         }, "DSPSyncMeasurementThread").start()
     }
@@ -745,6 +835,9 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
         if (activity == null) {
             promise.reject("NO_ACTIVITY", "No foreground activity available to open document picker.")
             return
+        }
+        pendingFilePickerPromise?.let { prev ->
+            prev.resolve(Arguments.createMap().apply { putBoolean("cancelled", true) })
         }
         pendingFilePickerPromise = promise
         try {
@@ -763,8 +856,16 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
     fun exportPdfFile(params: ReadableMap, promise: Promise) {
         try {
             val rawName = params.getString("fileName") ?: "DSPCorrectionPro_Report.pdf"
-            val sanitizedName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                .let { if (it.endsWith(".pdf", ignoreCase = true)) it else "$it.pdf" }
+            val baseWithoutExt = if (rawName.endsWith(".pdf", ignoreCase = true)) {
+                rawName.substring(0, rawName.length - 4)
+            } else {
+                rawName
+            }
+            val safeBase = baseWithoutExt.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank {
+                "DSPCorrectionPro_Report"
+            }
+            val sanitizedName = "$safeBase.pdf"
+
             val pdfBase64 = params.getString("pdfBase64")
                 ?: throw IllegalArgumentException("Missing pdfBase64 payload")
             val mode = params.getString("mode") ?: "save"
@@ -781,7 +882,9 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
             var savedLocation = internalFile.absolutePath
 
-            // 2. On Android 10+ (API 29+), also write a copy to public Downloads/DSPCorrectionPro
+            // 2. Write user-visible copy:
+            // - Android 10+ (API 29+): Public Downloads/DSPCorrectionPro via MediaStore
+            // - Android 7-9 (API 24-28): App-accessible external Downloads folder (no runtime storage permission needed)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
                     val values = ContentValues().apply {
@@ -801,7 +904,18 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                         savedLocation = "Downloads/DSPCorrectionPro/$sanitizedName"
                     }
                 } catch (_: Exception) {
-                    // Keep internalFile.absolutePath fallback
+                }
+            } else {
+                try {
+                    val extDownloads = reactContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    if (extDownloads != null) {
+                        val subDir = File(extDownloads, "DSPCorrectionPro")
+                        if (!subDir.exists()) subDir.mkdirs()
+                        val extFile = File(subDir, sanitizedName)
+                        FileOutputStream(extFile).use { it.write(pdfBytes) }
+                        savedLocation = extFile.absolutePath
+                    }
+                } catch (_: Exception) {
                 }
             }
 
@@ -839,9 +953,88 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
     // --- Helpers ---
 
+    private fun requestAudioFocusIfNeeded() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (audioFocusRequest == null) {
+                    audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build()
+                        )
+                        .setOnAudioFocusChangeListener(focusChangeListener, mainHandler)
+                        .build()
+                }
+                audioFocusRequest?.let { audioManager.requestAudioFocus(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    focusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+                )
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun abandonAudioFocusIfIdle() {
+        if (isCapturing.get() || isGenerating.get() || isMeasuring.get()) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(focusChangeListener)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun resampleFloatArray(
+        src: FloatArray,
+        srcLen: Int,
+        srcRate: Int,
+        dstRate: Int
+    ): FloatArray {
+        if (srcLen <= 0) return FloatArray(0)
+        if (srcRate <= 0 || dstRate <= 0 || srcRate == dstRate) {
+            return if (src.size == srcLen) src else src.copyOf(srcLen)
+        }
+        val ratio = srcRate.toDouble() / dstRate.toDouble()
+        val dstLen = max(1, (srcLen.toDouble() / ratio).roundToInt())
+        val out = FloatArray(dstLen)
+
+        fun sampleAt(idx: Int): Float {
+            val c = idx.coerceIn(0, srcLen - 1)
+            return src[c]
+        }
+
+        for (i in 0 until dstLen) {
+            val pos = i * ratio
+            val i1 = floor(pos).toInt()
+            val t = pos - i1
+
+            val y0 = sampleAt(i1 - 1)
+            val y1 = sampleAt(i1)
+            val y2 = sampleAt(i1 + 1)
+            val y3 = sampleAt(i1 + 2)
+
+            val a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3
+            val a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+            val a2 = -0.5 * y0 + 0.5 * y2
+            val a3 = y1.toDouble()
+
+            val v = ((a0 * t + a1) * t + a2) * t + a3
+            out[i] = v.toFloat().coerceIn(-1.0f, 1.0f)
+        }
+        return out
+    }
+
     private fun resolveHardwareSampleRate(): Int {
         val nativeProp = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
-        val candidates = listOfNotNull(48000, nativeProp, 44100).distinct()
+        // Prefer the device's native output mixer sample rate first to prevent OS SRC pitch/rate mismatch
+        val candidates = listOfNotNull(nativeProp, 48000, 44100).distinct()
         for (rate in candidates) {
             val minBuf = AudioRecord.getMinBufferSize(
                 rate,
@@ -850,12 +1043,24 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
             )
             if (minBuf > 0) return rate
         }
-        return 44100
+        return 48000
     }
 
     private fun isUnprocessedAudioSupported(): Boolean {
         val prop = audioManager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED)
         return prop.equals("true", ignoreCase = true)
+    }
+
+    private fun createBestAudioRecordWithFallback(
+        preferredRate: Int,
+        minFrames: Int
+    ): Pair<AudioRecord, Boolean>? {
+        val nativeProp = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
+        val ratesToTry = listOfNotNull(preferredRate, nativeProp, 48000, 44100).distinct()
+        for (rate in ratesToTry) {
+            createBestAudioRecord(rate, minFrames)?.let { return it }
+        }
+        return null
     }
 
     private fun createBestAudioRecord(sampleRate: Int, minFrames: Int): Pair<AudioRecord, Boolean>? {
@@ -905,13 +1110,32 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
         return null
     }
 
-    private fun resolvePreferredInputDevice(): AudioDeviceInfo? {
-        val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+    private fun listFilteredInputDevices(): List<AudioDeviceInfo> {
+        return audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            .filter {
+                it.isSource &&
+                    it.type != AudioDeviceInfo.TYPE_TELEPHONY &&
+                    it.type != AudioDeviceInfo.TYPE_FM_TUNER
+            }
+    }
+
+    /**
+     * Unified active input resolver used identically by buildRouteInfoMap(), startLiveCapture(),
+     * and runSynchronizedMeasurement() so hardware AudioRecord ALWAYS binds to the exact mic displayed in UI.
+     */
+    private fun resolveActiveInputDevice(): AudioDeviceInfo? {
+        val rawInputs = listFilteredInputDevices()
         val prefId = preferredInputDeviceId
         if (prefId != null) {
-            inputs.firstOrNull { it.id == prefId }?.let { return it }
+            rawInputs.firstOrNull { it.id == prefId }?.let { return it }
         }
-        return null
+        // Prefer external USB or Wired measurement mic automatically when connected
+        rawInputs.firstOrNull {
+            val cat = classifyInputCategory(it.type)
+            cat == "usb" || cat == "wired"
+        }?.let { return it }
+
+        return rawInputs.firstOrNull()
     }
 
     private fun classifyInputCategory(type: Int): String = when (type) {
@@ -925,8 +1149,8 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
         AudioDeviceInfo.TYPE_AUX_LINE -> "wired"
         AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-        26, // TYPE_BLE_HEADSET (API 31)
-        27  // TYPE_BLE_SPEAKER (API 31)
+        26, // TYPE_BLE_HEADSET
+        27  // TYPE_BLE_SPEAKER
         -> "bluetooth"
         else -> "external"
     }
@@ -953,7 +1177,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
     private fun friendlyInputName(info: AudioDeviceInfo): String {
         val prod = info.productName?.toString()?.trim().orEmpty()
-        val label = when (info.type) {
+        return when (info.type) {
             AudioDeviceInfo.TYPE_BUILTIN_MIC -> {
                 val addr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.address else ""
                 if (addr.contains("back", ignoreCase = true)) "Internal Back Microphone"
@@ -967,7 +1191,6 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO, 26 -> if (prod.isNotEmpty()) "Bluetooth Mic ($prod)" else "Bluetooth Microphone"
             else -> if (prod.isNotEmpty()) prod else "External Audio Input"
         }
-        return label
     }
 
     private fun friendlyOutputName(info: AudioDeviceInfo): String {
@@ -982,17 +1205,11 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
     }
 
     private fun buildRouteInfoMap(): WritableMap {
-        val rawInputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-            .filter { it.isSource && it.type != AudioDeviceInfo.TYPE_TELEPHONY && it.type != AudioDeviceInfo.TYPE_FM_TUNER }
-
+        val rawInputs = listFilteredInputDevices()
         val inputsArray = Arguments.createArray()
-        var firstExternalOrDefault: AudioDeviceInfo? = null
 
         rawInputs.forEachIndexed { idx, dev ->
             val cat = classifyInputCategory(dev.type)
-            if (firstExternalOrDefault == null && (cat == "usb" || cat == "wired")) {
-                firstExternalOrDefault = dev
-            }
             val map = Arguments.createMap().apply {
                 putString("id", dev.id.toString())
                 putString("name", friendlyInputName(dev))
@@ -1012,15 +1229,11 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
             inputsArray.pushMap(fallback)
         }
 
-        val activeInput = resolvePreferredInputDevice()
-            ?: firstExternalOrDefault
-            ?: rawInputs.firstOrNull()
-
+        val activeInput = resolveActiveInputDevice()
         val selectedId = activeInput?.id?.toString() ?: "default"
         val selectedName = activeInput?.let { friendlyInputName(it) } ?: "Internal Microphone"
         val selectedCat = activeInput?.let { classifyInputCategory(it.type) } ?: "internal"
 
-        // Determine active output route (prioritize external routes: Bluetooth / USB / Wired over built-in speaker)
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { it.isSink }
         val activeOutput = outputs.firstOrNull { classifyOutputCategory(it.type) == "bluetooth" }
             ?: outputs.firstOrNull { classifyOutputCategory(it.type) == "usb" }
@@ -1030,7 +1243,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
         val outCat = activeOutput?.let { classifyOutputCategory(it.type) } ?: "speaker"
         val outName = activeOutput?.let { friendlyOutputName(it) } ?: "Device Speaker"
-        val sr = resolveHardwareSampleRate()
+        val sr = activeAudioRecord?.sampleRate ?: resolveHardwareSampleRate()
         val framesPerBuf = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull() ?: 256
         val estBufMs = (framesPerBuf.toDouble() / sr.toDouble()) * 1000.0
 
@@ -1099,15 +1312,34 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
-    override fun onHostResume() {}
+    override fun onHostResume() {
+        emitRouteChange()
+    }
 
-    override fun onHostPause() {}
+    override fun onHostPause() {
+        val wasActive = isCapturing.get() || isGenerating.get()
+        stopLiveCaptureInternal()
+        stopSignalGeneratorInternal()
+        abandonAudioFocusIfIdle()
+        if (wasActive) {
+            emitError("Audio stream paused while app moved to background.")
+        }
+    }
 
     override fun onHostDestroy() {
         stopLiveCaptureInternal()
         stopSignalGeneratorInternal()
+        abandonAudioFocusIfIdle()
+        pendingPermissionPromise?.resolve(false)
+        pendingPermissionPromise = null
+        pendingFilePickerPromise?.resolve(Arguments.createMap().apply { putBoolean("cancelled", true) })
+        pendingFilePickerPromise = null
         try {
             audioManager.unregisterAudioDeviceCallback(deviceCallback)
+        } catch (_: Exception) {}
+        try {
+            reactContext.removeActivityEventListener(activityEventListener)
+            reactContext.removeLifecycleEventListener(this)
         } catch (_: Exception) {}
     }
 }

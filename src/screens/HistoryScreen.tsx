@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Modal,
@@ -32,6 +32,15 @@ export const HistoryScreen: React.FC = () => {
   const [renamingItem, setRenamingItem] = useState<HistoryItem | null>(null);
   const [renameText, setRenameText] = useState('');
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (exportTimerRef.current) {
+        clearTimeout(exportTimerRef.current);
+      }
+    };
+  }, []);
 
   const visibleItems = historyItems.filter(item =>
     filter === 'all' ? true : item.kind === filter,
@@ -53,7 +62,10 @@ export const HistoryScreen: React.FC = () => {
           ? 'Opened native PDF Share sheet'
           : `Saved PDF: ${res.savedPath}`,
       );
-      setTimeout(() => setExportStatus(null), 3500);
+      if (exportTimerRef.current) {
+        clearTimeout(exportTimerRef.current);
+      }
+      exportTimerRef.current = setTimeout(() => setExportStatus(null), 3500);
     } catch (err: any) {
       Alert.alert(
         'PDF Export',
@@ -401,6 +413,61 @@ export const HistoryScreen: React.FC = () => {
       >
         {selectedReport ? (
           <View style={styles.detailStack}>
+            <View
+              style={[
+                styles.eqTableCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                  gap: 4,
+                },
+              ]}
+            >
+              <Text style={[styles.itemMeta, { color: colors.textSecondary }]}>
+                Target: {selectedReport.targetCurveLabel} •{' '}
+                {Math.max(1, selectedReport.passes.length)} EQ Pass
+                {selectedReport.passes.length === 1 ? '' : 'es'}
+              </Text>
+              <Text style={[styles.itemMeta, { color: colors.textSecondary }]}>
+                Mic: {selectedReport.micName}
+                {selectedReport.micCalFileName
+                  ? ` (Cal: ${selectedReport.micCalFileName})`
+                  : selectedReport.isSplCalibrated
+                  ? ' (SPL Offset Calibrated)'
+                  : ' (Uncalibrated)'}
+              </Text>
+              <Text style={[styles.itemMeta, { color: colors.textSecondary }]}>
+                Timing Method:{' '}
+                {selectedReport.timeAlignment.method === 'manual'
+                  ? 'Manual Distance (cm)'
+                  : 'Acoustic Microphone'}
+              </Text>
+              {selectedReport.timeAlignment.polarityCheck ? (
+                <Text
+                  style={[
+                    styles.splStat,
+                    { color: colors.primary, marginTop: 3 },
+                  ]}
+                >
+                  Sub Polarity:{' '}
+                  {selectedReport.timeAlignment.polarityCheck.recommendedPhase}°
+                  (+
+                  {selectedReport.timeAlignment.polarityCheck.gainDifferenceDb.toFixed(
+                    1,
+                  )}{' '}
+                  dB XO sum • 0°:{' '}
+                  {selectedReport.timeAlignment.polarityCheck.spl0DegDb.toFixed(
+                    1,
+                  )}{' '}
+                  dB vs 180°:{' '}
+                  {selectedReport.timeAlignment.polarityCheck.spl180DegDb.toFixed(
+                    1,
+                  )}{' '}
+                  dB)
+                </Text>
+              ) : null}
+            </View>
+
             <FrequencyResponseChart
               height={210}
               series={[

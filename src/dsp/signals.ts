@@ -26,6 +26,7 @@ export interface SweepStimulus {
   fStartHz: number;
   fEndHz: number;
   durationSec: number;
+  amplitude: number;
 }
 
 /**
@@ -230,5 +231,6 @@ export function generateExponentialSineSweep(
     fStartHz,
     fEndHz: safeEndHz,
     durationSec: T,
+    amplitude,
   };
 }

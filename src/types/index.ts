@@ -114,6 +114,8 @@ export interface EqPassRecord {
   incrementalBands: EqBandSetting[];
   rmsErrorBeforeDb: number;
   rmsErrorProjectedDb: number;
+  referenceLevelDb?: number;
+  clipped?: boolean;
   subLevelSuggestion: string | null;
   snrDb: number;
   measuredAt: string;

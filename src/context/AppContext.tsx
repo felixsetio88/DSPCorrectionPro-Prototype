@@ -4,6 +4,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import { DSPAudioEngine } from '../native/DSPAudioEngine';
@@ -91,6 +92,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   );
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
 
+  const routeInfoRef = useRef<AudioRouteInfo | null>(null);
+  routeInfoRef.current = routeInfo;
+  const micCalibrationsRef = useRef<Record<string, MicCalibrationProfile>>({});
+  micCalibrationsRef.current = micCalibrations;
+
   const refreshAudioRoutes = useCallback(async () => {
     if (!DSPAudioEngine.isAvailable()) {
       setRouteError(
@@ -100,6 +106,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     }
     try {
       const info = await DSPAudioEngine.getAudioRouteInfo();
+      routeInfoRef.current = info;
       setRouteInfo(info);
       setRouteError(null);
     } catch (err: any) {
@@ -137,6 +144,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         ]);
       if (!mounted) return;
       setThemeMode(savedTheme);
+      micCalibrationsRef.current = savedCals;
       setMicCalibrations(savedCals);
       setHistoryItems(savedHistory);
       setCustomTargetPoints(savedCustom);
@@ -145,6 +153,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
     const sub = DSPAudioEngine.onAudioRouteChanged(info => {
       if (mounted) {
+        routeInfoRef.current = info;
         setRouteInfo(info);
         setRouteError(null);
       }
@@ -167,6 +176,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   const selectMicrophone = useCallback(async (deviceId: string | null) => {
     try {
       const updated = await DSPAudioEngine.selectInputDevice(deviceId);
+      routeInfoRef.current = updated;
       setRouteInfo(updated);
       setRouteError(null);
     } catch (err: any) {
@@ -189,8 +199,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         return { ok: false, message: 'Cancelled' };
       }
       const parsed = parseCalibrationFile(picked.content);
-      const { micId, micName } = getStableMicKey(routeInfo);
-      const prev = micCalibrations[micId];
+      const { micId, micName } = getStableMicKey(routeInfoRef.current);
+      const prev = micCalibrationsRef.current[micId];
 
       const profile: MicCalibrationProfile = {
         micId,
@@ -205,7 +215,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         updatedAt: new Date().toISOString(),
       };
 
+      micCalibrationsRef.current = {
+        ...micCalibrationsRef.current,
+        [micId]: profile,
+      };
+      setMicCalibrations(micCalibrationsRef.current);
       const updatedAll = await saveMicCalibrationProfile(profile);
+      micCalibrationsRef.current = updatedAll;
       setMicCalibrations(updatedAll);
       return {
         ok: true,
@@ -217,11 +233,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         message: err?.message ?? 'Failed to parse calibration file.',
       };
     }
-  }, [micCalibrations, routeInfo]);
+  }, []);
 
   const clearCalibrationFileForActiveMic = useCallback(async () => {
-    const { micId, micName } = getStableMicKey(routeInfo);
-    const prev = micCalibrations[micId];
+    const { micId, micName } = getStableMicKey(routeInfoRef.current);
+    const prev = micCalibrationsRef.current[micId];
     const profile: MicCalibrationProfile = {
       micId,
       micName,
@@ -231,14 +247,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       points: [],
       updatedAt: new Date().toISOString(),
     };
+    micCalibrationsRef.current = {
+      ...micCalibrationsRef.current,
+      [micId]: profile,
+    };
+    setMicCalibrations(micCalibrationsRef.current);
     const updatedAll = await saveMicCalibrationProfile(profile);
+    micCalibrationsRef.current = updatedAll;
     setMicCalibrations(updatedAll);
-  }, [micCalibrations, routeInfo]);
+  }, []);
 
   const updateSplOffsetForActiveMic = useCallback(
     async (offsetDb: number) => {
-      const { micId, micName } = getStableMicKey(routeInfo);
-      const prev = micCalibrations[micId];
+      const { micId, micName } = getStableMicKey(routeInfoRef.current);
+      const prev = micCalibrationsRef.current[micId];
       const clamped = Math.max(-60, Math.min(60, Number(offsetDb.toFixed(1))));
       const profile: MicCalibrationProfile = {
         micId,
@@ -249,10 +271,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         points: prev?.points ?? [],
         updatedAt: new Date().toISOString(),
       };
+      micCalibrationsRef.current = {
+        ...micCalibrationsRef.current,
+        [micId]: profile,
+      };
+      setMicCalibrations(micCalibrationsRef.current);
       const updatedAll = await saveMicCalibrationProfile(profile);
+      micCalibrationsRef.current = updatedAll;
       setMicCalibrations(updatedAll);
     },
-    [micCalibrations, routeInfo],
+    [],
   );
 
   const updateCustomTargetPoints = useCallback(

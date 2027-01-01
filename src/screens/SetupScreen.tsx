@@ -67,6 +67,7 @@ import {
 
 type WizardStep = 1 | 2 | 3 | 4 | 5;
 
+const SETUP_LEVEL_OWNER = 'setup-step2';
 const STEP_LABELS = ['Pre-Check', 'Level & XO', 'Timing', 'Equalizer', 'Report'];
 
 export const SetupScreen: React.FC = () => {
@@ -108,8 +109,12 @@ export const SetupScreen: React.FC = () => {
   const [step2Error, setStep2Error] = useState<string | null>(null);
   const levelSplProcRef = useRef(new SplRealtimeProcessor(48000, 'C', 'fast'));
   const levelSubRef = useRef<{ remove: () => void } | null>(null);
+  const levelErrSubRef = useRef<{ remove: () => void } | null>(null);
+  const levelOwnedRef = useRef(false);
+  const activeMicCalibrationRef = useRef(activeMicCalibration);
+  activeMicCalibrationRef.current = activeMicCalibration;
 
-  // Step 3 State (Time Alignment)
+  // Step 3 State (Time Alignment — zero pre-filled/placeholder distances!)
   const [manualDistanceMode, setManualDistanceMode] = useState(false);
   const [rearEnabled, setRearEnabled] = useState(true);
   const [rawArrivals, setRawArrivals] = useState<
@@ -128,11 +133,11 @@ export const SetupScreen: React.FC = () => {
   const [manualCmInputs, setManualCmInputs] = useState<
     Record<SpeakerChannelId, string>
   >({
-    FL: '82',
-    FR: '132',
-    RL: '148',
-    RR: '176',
-    SUB: '215',
+    FL: '',
+    FR: '',
+    RL: '',
+    RR: '',
+    SUB: '',
   });
   const [subXoConfirmed, setSubXoConfirmed] = useState(false);
   const [spl0Deg, setSpl0Deg] = useState<number | null>(null);
@@ -151,6 +156,7 @@ export const SetupScreen: React.FC = () => {
   const [verifyAfterCurve, setVerifyAfterCurve] = useState<
     EqPassRecord['measuredCurve'] | null
   >(null);
+  const [verifyAfterClipped, setVerifyAfterClipped] = useState(false);
   const [sweepBusy, setSweepBusy] = useState(false);
   const [sweepError, setSweepError] = useState<string | null>(null);
 
@@ -161,6 +167,31 @@ export const SetupScreen: React.FC = () => {
   const [reportNameInput, setReportNameInput] = useState('');
   const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
 
+  // Invalidate downstream EQ passes whenever target curve, EQ band centers, or system topology changes
+  const invalidateEqPasses = () => {
+    setEqPasses([]);
+    setVerifyAfterCurve(null);
+    setVerifyAfterClipped(false);
+    setCompletedReport(null);
+    setSweepError(null);
+  };
+
+  const handleSetHasSubwoofer = (val: boolean) => {
+    if (val === hasSubwoofer) return;
+    setHasSubwoofer(val);
+    setRawArrivals(prev => {
+      const next = { ...prev };
+      delete next.SUB;
+      return next;
+    });
+    setSubXoConfirmed(false);
+    setSpl0Deg(null);
+    setSpl180Deg(null);
+    setPolarityResult(null);
+    setFaderResetConfirmed(false);
+    invalidateEqPasses();
+  };
+
   const crossover = useMemo(
     () => computeRecommendedCrossovers(hasSubwoofer),
     [hasSubwoofer],
@@ -168,16 +199,28 @@ export const SetupScreen: React.FC = () => {
 
   const computedTaChannels = useMemo(() => {
     if (manualDistanceMode) {
-      const parsed: Partial<Record<SpeakerChannelId, number>> = {
-        FL: Number(manualCmInputs.FL),
-        FR: Number(manualCmInputs.FR),
+      const parsePositiveCm = (raw: string): number | undefined => {
+        const trimmed = raw.trim();
+        if (!trimmed) return undefined;
+        const val = Number(trimmed);
+        return Number.isFinite(val) && val > 0 ? val : undefined;
       };
+
+      const parsed: Partial<Record<SpeakerChannelId, number>> = {};
+      const fl = parsePositiveCm(manualCmInputs.FL);
+      const fr = parsePositiveCm(manualCmInputs.FR);
+      if (fl !== undefined) parsed.FL = fl;
+      if (fr !== undefined) parsed.FR = fr;
+
       if (rearEnabled) {
-        parsed.RL = Number(manualCmInputs.RL);
-        parsed.RR = Number(manualCmInputs.RR);
+        const rl = parsePositiveCm(manualCmInputs.RL);
+        const rr = parsePositiveCm(manualCmInputs.RR);
+        if (rl !== undefined) parsed.RL = rl;
+        if (rr !== undefined) parsed.RR = rr;
       }
       if (hasSubwoofer) {
-        parsed.SUB = Number(manualCmInputs.SUB);
+        const sub = parsePositiveCm(manualCmInputs.SUB);
+        if (sub !== undefined) parsed.SUB = sub;
       }
       return computeDelaysFromManualDistancesCm(parsed, 20);
     }
@@ -201,13 +244,31 @@ export const SetupScreen: React.FC = () => {
     hasSubwoofer,
   ]);
 
-  // Stop any live pink-noise level check when leaving Step 2 or leaving tab
+  // Query live hardware sample rate before synthesizing stimuli to avoid 44.1 kHz / 48 kHz mismatch
+  const resolveLiveHardwareSampleRate = async (): Promise<number> => {
+    try {
+      const info = await DSPAudioEngine.getAudioRouteInfo();
+      if (info?.sampleRate && info.sampleRate > 0) {
+        return info.sampleRate;
+      }
+    } catch {}
+    return routeInfo?.sampleRate ?? 48000;
+  };
+
+  // Stop any live pink-noise level check ONLY if SetupScreen Step 2 actually started it
   const stopPinkNoiseLevelCheck = async () => {
     levelSubRef.current?.remove();
     levelSubRef.current = null;
+    levelErrSubRef.current?.remove();
+    levelErrSubRef.current = null;
     setLevelCheckRunning(false);
-    await DSPAudioEngine.stopSignalGenerator();
-    await DSPAudioEngine.stopLiveCapture();
+
+    if (!levelOwnedRef.current) {
+      return;
+    }
+    levelOwnedRef.current = false;
+    await DSPAudioEngine.releaseSignalGenerator(SETUP_LEVEL_OWNER);
+    await DSPAudioEngine.releaseLiveCapture(SETUP_LEVEL_OWNER);
   };
 
   useEffect(() => {
@@ -236,11 +297,15 @@ export const SetupScreen: React.FC = () => {
     }
 
     try {
-      const cap = await DSPAudioEngine.startLiveCapture(2048);
+      levelOwnedRef.current = true;
+      const cap = await DSPAudioEngine.acquireLiveCapture(
+        SETUP_LEVEL_OWNER,
+        2048,
+      );
       levelSplProcRef.current.configure(cap.sampleRate, 'C', 'fast');
       levelSplProcRef.current.resetStats();
 
-      await DSPAudioEngine.startSignalGenerator({
+      await DSPAudioEngine.setOwnedSignalGenerator(SETUP_LEVEL_OWNER, {
         type: 'pink',
         frequencyHz: 1000,
         volume: 0.65,
@@ -249,15 +314,21 @@ export const SetupScreen: React.FC = () => {
 
       levelSubRef.current = DSPAudioEngine.onAudioFrame(ev => {
         const pcm = decodeBase64ToFloat32(ev.pcmBase64);
-        const cal1k = interpolateMicSensitivityDb(
-          activeMicCalibration?.points,
-          1000,
-        );
-        const userOff = activeMicCalibration?.splOffsetDb ?? 0;
+        const liveCal = activeMicCalibrationRef.current;
+        const cal1k = interpolateMicSensitivityDb(liveCal?.points, 1000);
+        const userOff = liveCal?.splOffsetDb ?? 0;
         const totalOff = NOMINAL_DBFS_TO_SPL_OFFSET_DB + userOff - cal1k;
         const res = levelSplProcRef.current.processBlock(pcm, totalOff);
         setLevelSplDb(res.currentDb);
         setLevelClipping(res.isClipping || ev.clippedSamples > 0);
+      });
+
+      levelErrSubRef.current = DSPAudioEngine.onAudioError(e => {
+        levelOwnedRef.current = false;
+        levelSubRef.current?.remove();
+        levelSubRef.current = null;
+        setLevelCheckRunning(false);
+        setStep2Error(e.message);
       });
 
       setLevelCheckRunning(true);
@@ -284,7 +355,7 @@ export const SetupScreen: React.FC = () => {
     setTaBusy(true);
 
     try {
-      const sr = routeInfo?.sampleRate ?? 48000;
+      const sr = await resolveLiveHardwareSampleRate();
       const stim = generateHighFreqTimingPairStimulus(sr);
 
       const rawRes = await DSPAudioEngine.runSynchronizedMeasurement({
@@ -328,6 +399,8 @@ export const SetupScreen: React.FC = () => {
           source: 'acoustic',
         },
       }));
+      setFaderResetConfirmed(false);
+      invalidateEqPasses();
     } catch (err: any) {
       setTaError(err?.message ?? 'Time-alignment measurement failed.');
     } finally {
@@ -349,7 +422,7 @@ export const SetupScreen: React.FC = () => {
     setTaBusy(true);
 
     try {
-      const sr = routeInfo?.sampleRate ?? 48000;
+      const sr = await resolveLiveHardwareSampleRate();
       const stim = generateSubwooferTimingStimulus(sr);
 
       const rawRes = await DSPAudioEngine.runSynchronizedMeasurement({
@@ -388,6 +461,8 @@ export const SetupScreen: React.FC = () => {
           source: 'acoustic',
         },
       }));
+      setFaderResetConfirmed(false);
+      invalidateEqPasses();
     } catch (err: any) {
       setTaError(err?.message ?? 'Subwoofer delay measurement failed.');
     } finally {
@@ -398,11 +473,18 @@ export const SetupScreen: React.FC = () => {
 
   const measurePolarityPhase = async (phaseDeg: 0 | 180) => {
     setTaError(null);
+    const permitted =
+      micPermissionGranted === true ? true : await requestMicPermission();
+    if (!permitted) {
+      setTaError('Microphone permission is required.');
+      return;
+    }
+
     setTaBusy(true);
     setActiveMeasuringChannels(['FL', 'FR', 'SUB']);
 
     try {
-      const sr = routeInfo?.sampleRate ?? 48000;
+      const sr = await resolveLiveHardwareSampleRate();
       const { monoBurst, lowHz, highHz } = generatePolarityCrossoverStimulus(
         sr,
         crossover.frontRearHpfHz,
@@ -418,8 +500,13 @@ export const SetupScreen: React.FC = () => {
       });
 
       const recorded = decodeBase64ToFloat32(rawRes.recordedBase64);
+      const liveCal = activeMicCalibrationRef.current;
       const totalSplOff =
-        NOMINAL_DBFS_TO_SPL_OFFSET_DB + (activeMicCalibration?.splOffsetDb ?? 0);
+        NOMINAL_DBFS_TO_SPL_OFFSET_DB + (liveCal?.splOffsetDb ?? 0);
+
+      const actualBurstSamples = Math.round(
+        monoBurst.length * (rawRes.sampleRate / sr),
+      );
 
       const bandRes = measureCrossoverBandLevelDb(
         recorded,
@@ -428,6 +515,7 @@ export const SetupScreen: React.FC = () => {
         lowHz,
         highHz,
         totalSplOff,
+        actualBurstSamples,
       );
 
       if (!bandRes.ok) {
@@ -446,6 +534,7 @@ export const SetupScreen: React.FC = () => {
           setPolarityResult(compareSubwooferPolarity(spl0Deg, bandRes.bandDb));
         }
       }
+      invalidateEqPasses();
     } catch (err: any) {
       setTaError(err?.message ?? 'Polarity measurement error.');
     } finally {
@@ -475,7 +564,7 @@ export const SetupScreen: React.FC = () => {
 
     setSweepBusy(true);
     try {
-      const sr = routeInfo?.sampleRate ?? 48000;
+      const sr = await resolveLiveHardwareSampleRate();
       const stim = generateExponentialSineSweep(sr, 3.0, 20, 20000, 0.82);
       const sweepB64 = encodeFloat32ToBase64(stim.sweep);
 
@@ -499,12 +588,13 @@ export const SetupScreen: React.FC = () => {
               0.82,
             );
 
+      const liveCal = activeMicCalibrationRef.current;
       const sweepAnalysis = analyzeRecordedSweep(
         recorded,
         rawRes.preRollSamples,
         effectiveStim,
-        activeMicCalibration?.points,
-        activeMicCalibration?.splOffsetDb ?? 0,
+        liveCal?.points,
+        liveCal?.splOffsetDb ?? 0,
         rawRes.clippedSamples,
       );
 
@@ -537,6 +627,8 @@ export const SetupScreen: React.FC = () => {
         {
           hasSubwoofer,
           previousCumulativeBands: prevPass?.cumulativeBands,
+          lockedReferenceLevelDb:
+            basePasses.length > 0 ? basePasses[0].referenceLevelDb : undefined,
         },
       );
 
@@ -549,12 +641,15 @@ export const SetupScreen: React.FC = () => {
         incrementalBands: eqSolved.incrementalBands,
         rmsErrorBeforeDb: eqSolved.rmsErrorBeforeDb,
         rmsErrorProjectedDb: eqSolved.rmsErrorProjectedDb,
+        referenceLevelDb: eqSolved.referenceLevelDb,
+        clipped: sweepAnalysis.clipped,
         subLevelSuggestion: subGainHint,
         snrDb: sweepAnalysis.snrDb,
         measuredAt: new Date().toISOString(),
       };
 
       setVerifyAfterCurve(null);
+      setVerifyAfterClipped(false);
       setEqPasses([...basePasses, newPass]);
     } catch (err: any) {
       setSweepError(err?.message ?? 'Sweep measurement failed.');
@@ -563,12 +658,19 @@ export const SetupScreen: React.FC = () => {
     }
   };
 
-  // Optional final verification sweep after Pass 3 EQ entry
+  // Optional final verification sweep after entering current pass's EQ settings on head unit
   const runFinalVerificationOnlySweep = async () => {
     setSweepError(null);
+    const permitted =
+      micPermissionGranted === true ? true : await requestMicPermission();
+    if (!permitted) {
+      setSweepError('Microphone permission is required.');
+      return;
+    }
+
     setSweepBusy(true);
     try {
-      const sr = routeInfo?.sampleRate ?? 48000;
+      const sr = await resolveLiveHardwareSampleRate();
       const stim = generateExponentialSineSweep(sr, 3.0, 20, 20000, 0.82);
       const sweepB64 = encodeFloat32ToBase64(stim.sweep);
       const rawRes = await DSPAudioEngine.runSynchronizedMeasurement({
@@ -583,12 +685,13 @@ export const SetupScreen: React.FC = () => {
         rawRes.sampleRate === sr
           ? stim
           : generateExponentialSineSweep(rawRes.sampleRate, 3.0, 20, 20000, 0.82);
+      const liveCal = activeMicCalibrationRef.current;
       const res = analyzeRecordedSweep(
         recorded,
         rawRes.preRollSamples,
         effectiveStim,
-        activeMicCalibration?.points,
-        activeMicCalibration?.splOffsetDb ?? 0,
+        liveCal?.points,
+        liveCal?.splOffsetDb ?? 0,
         rawRes.clippedSamples,
       );
       if (!res.ok) {
@@ -596,6 +699,7 @@ export const SetupScreen: React.FC = () => {
         return;
       }
       setVerifyAfterCurve(res.responseCurve);
+      setVerifyAfterClipped(res.clipped);
     } catch (err: any) {
       setSweepError(err?.message ?? 'Verification sweep failed.');
     } finally {
@@ -614,12 +718,11 @@ export const SetupScreen: React.FC = () => {
       TARGET_CURVE_OPTIONS.find(t => t.id === targetCurveId) ??
       TARGET_CURVE_OPTIONS[0];
 
-    const hasActualAfter = Boolean(verifyAfterCurve || eqPasses.length >= 2);
+    // Only mark as Actual Re-measured After if verifyAfterCurve was captured AFTER final cumulativeBands were entered;
+    // otherwise use lastPass.projectedAfterCurve so finalAfterCurve matches finalEqBands 100% honestly!
+    const hasActualAfter = Boolean(verifyAfterCurve);
     const actualOrProjectedAfter =
-      verifyAfterCurve ??
-      (eqPasses.length >= 2
-        ? lastPass.measuredCurve
-        : lastPass.projectedAfterCurve);
+      verifyAfterCurve ?? lastPass.projectedAfterCurve;
 
     const now = new Date();
     const defaultName = `Car DSP Tune (${targetMeta.shortLabel})`;
@@ -653,9 +756,7 @@ export const SetupScreen: React.FC = () => {
       finalAfterCurve: actualOrProjectedAfter,
       projectedFinalCurve: lastPass.projectedAfterCurve,
       targetCurve: lastPass.targetCurveAligned,
-      finalEqBands: verifyAfterCurve
-        ? lastPass.cumulativeBands
-        : lastPass.cumulativeBands,
+      finalEqBands: lastPass.cumulativeBands,
       passes: eqPasses,
       usedActualAfterMeasurement: hasActualAfter,
     };
@@ -669,6 +770,7 @@ export const SetupScreen: React.FC = () => {
   const resetWizardForNewTune = () => {
     setConfirmedFlatDsp(false);
     setRawArrivals({});
+    setManualCmInputs({ FL: '', FR: '', RL: '', RR: '', SUB: '' });
     setSubXoConfirmed(false);
     setSpl0Deg(null);
     setSpl180Deg(null);
@@ -676,6 +778,7 @@ export const SetupScreen: React.FC = () => {
     setFaderResetConfirmed(false);
     setEqPasses([]);
     setVerifyAfterCurve(null);
+    setVerifyAfterClipped(false);
     setCompletedReport(null);
     setPdfFeedback(null);
     setStep(1);
@@ -835,7 +938,7 @@ export const SetupScreen: React.FC = () => {
                   return (
                     <TouchableOpacity
                       key={opt.label}
-                      onPress={() => setHasSubwoofer(opt.val)}
+                      onPress={() => handleSetHasSubwoofer(opt.val)}
                       style={[
                         styles.togglePill,
                         {
@@ -915,6 +1018,8 @@ export const SetupScreen: React.FC = () => {
                     const res = await importCalibrationForActiveMic();
                     if (!res.ok && res.message !== 'Cancelled') {
                       Alert.alert('Calibration Import', res.message);
+                    } else if (res.ok) {
+                      invalidateEqPasses();
                     }
                   }}
                   style={[
@@ -934,7 +1039,10 @@ export const SetupScreen: React.FC = () => {
 
                 {activeMicCalibration?.calFileName ? (
                   <TouchableOpacity
-                    onPress={clearCalibrationFileForActiveMic}
+                    onPress={() => {
+                      clearCalibrationFileForActiveMic();
+                      invalidateEqPasses();
+                    }}
                     style={[
                       styles.clearCalBtn,
                       {
@@ -981,7 +1089,10 @@ export const SetupScreen: React.FC = () => {
                     <TouchableOpacity
                       key={tc.id}
                       onPress={() => {
-                        setTargetCurveId(tc.id);
+                        if (tc.id !== targetCurveId) {
+                          setTargetCurveId(tc.id);
+                          invalidateEqPasses();
+                        }
                         if (tc.id === 'custom') {
                           setCustomTargetSheetOpen(true);
                         }
@@ -1044,6 +1155,7 @@ export const SetupScreen: React.FC = () => {
                           setEqPresetId(pId);
                           const defaults = getDefaultEqFrequencies(pId);
                           setEqFreqsHz(defaults);
+                          invalidateEqPasses();
                           if (pId === 'custom') {
                             setFreqCsvText(defaults.join(', '));
                             setFreqEditorOpen(true);
@@ -1307,7 +1419,13 @@ export const SetupScreen: React.FC = () => {
                   <Text style={[styles.cardLabel, { color: colors.text }]}>
                     Rear Speakers
                   </Text>
-                  <TouchableOpacity onPress={() => setRearEnabled(r => !r)}>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setRearEnabled(r => !r);
+                      setFaderResetConfirmed(false);
+                      invalidateEqPasses();
+                    }}
+                  >
                     <Text
                       style={[styles.linkText, { color: colors.accentBlue }]}
                     >
@@ -1536,9 +1654,24 @@ export const SetupScreen: React.FC = () => {
                   },
                 ]}
               >
-                <Text style={[styles.cardLabel, { color: colors.text }]}>
-                  Speaker Distance to Driver Ear (cm)
-                </Text>
+                <View style={styles.rowBetween}>
+                  <Text style={[styles.cardLabel, { color: colors.text }]}>
+                    Speaker Distance to Driver Ear (cm)
+                  </Text>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setRearEnabled(r => !r);
+                      setFaderResetConfirmed(false);
+                      invalidateEqPasses();
+                    }}
+                  >
+                    <Text
+                      style={[styles.linkText, { color: colors.accentBlue }]}
+                    >
+                      {rearEnabled ? 'Skip Rear' : 'Enable Rear'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
                 {(
                   [
                     { id: 'FL', label: 'Front Left (FL)', show: true },
@@ -1565,9 +1698,13 @@ export const SetupScreen: React.FC = () => {
                       </Text>
                       <TextInput
                         value={manualCmInputs[sp.id]}
-                        onChangeText={txt =>
-                          setManualCmInputs(p => ({ ...p, [sp.id]: txt }))
-                        }
+                        onChangeText={txt => {
+                          setManualCmInputs(p => ({ ...p, [sp.id]: txt }));
+                          setFaderResetConfirmed(false);
+                          invalidateEqPasses();
+                        }}
+                        placeholder="Enter cm"
+                        placeholderTextColor={colors.textMuted}
                         keyboardType="decimal-pad"
                         style={[
                           styles.distInput,
@@ -1706,6 +1843,23 @@ export const SetupScreen: React.FC = () => {
               </View>
             ) : null}
 
+            {latestPass?.clipped || verifyAfterClipped ? (
+              <View
+                style={[
+                  styles.errCard,
+                  {
+                    backgroundColor: colors.dangerBg,
+                    borderColor: colors.danger,
+                  },
+                ]}
+              >
+                <Text style={[styles.errText, { color: colors.danger }]}>
+                  Microphone clipping detected during sweep! Lower head unit volume
+                  1–2 clicks and re-sweep for accurate EQ.
+                </Text>
+              </View>
+            ) : null}
+
             {/* One-line Subwoofer Gain Suggestion if bass level is far off midrange */}
             {latestPass?.subLevelSuggestion ? (
               <View
@@ -1759,7 +1913,7 @@ export const SetupScreen: React.FC = () => {
                         ? [
                             {
                               id: 'actualAfter',
-                              label: `Actual (Pass ${latestPass.passNumber})`,
+                              label: `Measured (Pass ${latestPass.passNumber})`,
                               color: colors.chartAfter,
                               points: latestPass.measuredCurve,
                               strokeWidth: 2.2,
@@ -1880,6 +2034,33 @@ export const SetupScreen: React.FC = () => {
                   </View>
                 </View>
 
+                {!verifyAfterCurve ? (
+                  <TouchableOpacity
+                    disabled={sweepBusy}
+                    onPress={runFinalVerificationOnlySweep}
+                    style={[
+                      styles.secondaryCta,
+                      {
+                        backgroundColor: colors.surface,
+                        borderColor: colors.primary,
+                      },
+                    ]}
+                  >
+                    {sweepBusy ? (
+                      <ActivityIndicator color={colors.primary} />
+                    ) : (
+                      <Text
+                        style={[
+                          styles.secondaryCtaText,
+                          { color: colors.primary },
+                        ]}
+                      >
+                        Verify Actual Post-EQ Response (Optional)
+                      </Text>
+                    )}
+                  </TouchableOpacity>
+                ) : null}
+
                 {/* Re-measure Next Pass (up to 3 passes) or Finish */}
                 <View style={styles.twoColRow}>
                   {eqPasses.length < 3 ? (
@@ -1905,32 +2086,6 @@ export const SetupScreen: React.FC = () => {
                           ]}
                         >
                           Next: Re-measure ({eqPasses.length + 1}/3)
-                        </Text>
-                      )}
-                    </TouchableOpacity>
-                  ) : !verifyAfterCurve ? (
-                    <TouchableOpacity
-                      disabled={sweepBusy}
-                      onPress={runFinalVerificationOnlySweep}
-                      style={[
-                        styles.secondaryCta,
-                        {
-                          flex: 1,
-                          backgroundColor: colors.surface,
-                          borderColor: colors.accentBlue,
-                        },
-                      ]}
-                    >
-                      {sweepBusy ? (
-                        <ActivityIndicator color={colors.accentBlue} />
-                      ) : (
-                        <Text
-                          style={[
-                            styles.secondaryCtaText,
-                            { color: colors.accentBlue },
-                          ]}
-                        >
-                          Verify Final Response
                         </Text>
                       )}
                     </TouchableOpacity>
@@ -2044,6 +2199,39 @@ export const SetupScreen: React.FC = () => {
 
             {/* Crossover Summary */}
             <CrossoverDiagram crossover={completedReport.crossover} />
+
+            {/* Subwoofer Polarity Result if measured */}
+            {completedReport.timeAlignment.polarityCheck ? (
+              <View
+                style={[
+                  styles.polResultBanner,
+                  {
+                    backgroundColor: colors.primaryMuted,
+                    borderColor: colors.primary,
+                  },
+                ]}
+              >
+                <Text
+                  style={[styles.polResultText, { color: colors.primary }]}
+                >
+                  Subwoofer Polarity:{' '}
+                  {completedReport.timeAlignment.polarityCheck.recommendedPhase}°
+                  (+
+                  {completedReport.timeAlignment.polarityCheck.gainDifferenceDb.toFixed(
+                    1,
+                  )}{' '}
+                  dB XO sum • 0°:{' '}
+                  {completedReport.timeAlignment.polarityCheck.spl0DegDb.toFixed(
+                    1,
+                  )}{' '}
+                  dB vs 180°:{' '}
+                  {completedReport.timeAlignment.polarityCheck.spl180DegDb.toFixed(
+                    1,
+                  )}{' '}
+                  dB)
+                </Text>
+              </View>
+            ) : null}
 
             {/* Time Alignment Cabin Diagram */}
             <CarCabinDiagram
@@ -2206,6 +2394,7 @@ export const SetupScreen: React.FC = () => {
               return;
             }
             setEqFreqsHz(uniqueSorted);
+            invalidateEqPasses();
             setFreqEditorOpen(false);
           }}
           style={[
@@ -2237,6 +2426,7 @@ export const SetupScreen: React.FC = () => {
                       : item,
                   );
                   updateCustomTargetPoints(next);
+                  invalidateEqPasses();
                 }}
                 style={[
                   styles.miniStep,
@@ -2256,6 +2446,7 @@ export const SetupScreen: React.FC = () => {
                       : item,
                   );
                   updateCustomTargetPoints(next);
+                  invalidateEqPasses();
                 }}
                 style={[
                   styles.miniStep,

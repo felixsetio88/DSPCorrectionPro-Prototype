@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
+  AppState,
   ScrollView,
   StyleSheet,
   Text,
@@ -30,6 +31,8 @@ import {
   WeightingMode,
 } from '../types';
 
+const SPL_OWNER = 'spl-screen';
+
 export const SplScreen: React.FC = () => {
   const {
     colors,
@@ -56,20 +59,49 @@ export const SplScreen: React.FC = () => {
   const [offsetInput, setOffsetInput] = useState('0.0');
   const [refSplInput, setRefSplInput] = useState('94.0');
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [resumeEpoch, setResumeEpoch] = useState(0);
 
   const processorRef = useRef(new SplRealtimeProcessor(48000, 'A', 'fast'));
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const calRef = useRef(activeMicCalibration);
   calRef.current = activeMicCalibration;
+  const latestOffsetRef = useRef<number>(activeMicCalibration?.splOffsetDb ?? 0);
+  const savedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    setOffsetInput(String(activeMicCalibration?.splOffsetDb ?? 0));
+    const off = activeMicCalibration?.splOffsetDb ?? 0;
+    latestOffsetRef.current = off;
+    setOffsetInput(String(off));
   }, [activeMicCalibration?.micId, activeMicCalibration?.splOffsetDb]);
+
+  // Reset min/max/Leq stats whenever the active hardware microphone changes
+  useEffect(() => {
+    processorRef.current.resetStats();
+  }, [routeInfo?.selectedInputId]);
+
+  useEffect(() => {
+    let prevAppState = AppState.currentState;
+    const sub = AppState.addEventListener('change', nextState => {
+      if (
+        (prevAppState === 'background' || prevAppState === 'inactive') &&
+        nextState === 'active'
+      ) {
+        setResumeEpoch(n => n + 1);
+      }
+      prevAppState = nextState;
+    });
+    return () => {
+      sub.remove();
+      if (savedNoticeTimerRef.current) {
+        clearTimeout(savedNoticeTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!isFocused) {
-      DSPAudioEngine.stopLiveCapture();
+      DSPAudioEngine.releaseLiveCapture(SPL_OWNER);
       return;
     }
 
@@ -90,8 +122,11 @@ export const SplScreen: React.FC = () => {
 
       try {
         setCaptureError(null);
-        const info = await DSPAudioEngine.startLiveCapture(2048);
-        if (!active) return;
+        const info = await DSPAudioEngine.acquireLiveCapture(SPL_OWNER, 2048);
+        if (!active) {
+          DSPAudioEngine.releaseLiveCapture(SPL_OWNER);
+          return;
+        }
         processorRef.current.configure(
           info.sampleRate,
           settingsRef.current.weighting,
@@ -110,7 +145,6 @@ export const SplScreen: React.FC = () => {
             s.response,
           );
 
-          // Apply 1 kHz sensitivity deviation from .cal file + manual per-mic offset
           const cal1kDeviation = interpolateMicSensitivityDb(cal?.points, 1000);
           const userOffset = cal?.splOffsetDb ?? 0;
           const totalOffset =
@@ -134,9 +168,9 @@ export const SplScreen: React.FC = () => {
       active = false;
       frameSub?.remove();
       errSub?.remove();
-      DSPAudioEngine.stopLiveCapture();
+      DSPAudioEngine.releaseLiveCapture(SPL_OWNER);
     };
-  }, [isFocused, micPermissionGranted, requestMicPermission]);
+  }, [isFocused, micPermissionGranted, requestMicPermission, resumeEpoch]);
 
   const isMicCalibrated = Boolean(
     activeMicCalibration &&
@@ -176,12 +210,18 @@ export const SplScreen: React.FC = () => {
     };
     await saveToHistory(item);
     setSavedNotice('Saved SPL reading to History');
-    setTimeout(() => setSavedNotice(null), 2600);
+    if (savedNoticeTimerRef.current) {
+      clearTimeout(savedNoticeTimerRef.current);
+    }
+    savedNoticeTimerRef.current = setTimeout(() => setSavedNotice(null), 2600);
   };
 
   const adjustOffsetBy = async (delta: number) => {
-    const curr = activeMicCalibration?.splOffsetDb ?? 0;
-    const next = Number((curr + delta).toFixed(1));
+    const next = Math.max(
+      -60,
+      Math.min(60, Number((latestOffsetRef.current + delta).toFixed(1))),
+    );
+    latestOffsetRef.current = next;
     setOffsetInput(String(next));
     await updateSplOffsetForActiveMic(next);
     processorRef.current.resetStats();
@@ -200,9 +240,11 @@ export const SplScreen: React.FC = () => {
       activeMicCalibration?.points,
       1000,
     );
+    // Match against weightedDbfs so live calibration aligns with external dBA/dBC/dBZ meter to 0.0 dB
     const unoffsetSpl =
-      reading.rawDbfs + NOMINAL_DBFS_TO_SPL_OFFSET_DB - cal1kDeviation;
+      reading.weightedDbfs + NOMINAL_DBFS_TO_SPL_OFFSET_DB - cal1kDeviation;
     const requiredOffset = Number((targetSpl - unoffsetSpl).toFixed(1));
+    latestOffsetRef.current = requiredOffset;
     setOffsetInput(String(requiredOffset));
     await updateSplOffsetForActiveMic(requiredOffset);
     processorRef.current.resetStats();

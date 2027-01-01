@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppState,
   ScrollView,
   StyleSheet,
   Text,
@@ -33,6 +34,7 @@ import {
   WeightingMode,
 } from '../types';
 
+const RTA_OWNER = 'rta-screen';
 const SINE_PRESETS_HZ = [40, 63, 80, 125, 250, 500, 1000, 2500, 6300, 12000];
 
 export const RtaScreen: React.FC = () => {
@@ -65,6 +67,7 @@ export const RtaScreen: React.FC = () => {
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [isUnprocessedStream, setIsUnprocessedStream] = useState<boolean>(true);
   const [sineInputText, setSineInputText] = useState('1000');
+  const [resumeEpoch, setResumeEpoch] = useState(0);
 
   const processorRef = useRef(new RtaRealtimeProcessor(8192));
   const settingsRef = useRef(settings);
@@ -74,11 +77,30 @@ export const RtaScreen: React.FC = () => {
   const calRef = useRef(activeMicCalibration);
   calRef.current = activeMicCalibration;
 
-  // Start / stop live microphone capture when tab is focused
+  // Automatically recover capture when returning to foreground from background or phone call
+  useEffect(() => {
+    let prevAppState = AppState.currentState;
+    const sub = AppState.addEventListener('change', nextState => {
+      if (
+        (prevAppState === 'background' || prevAppState === 'inactive') &&
+        nextState === 'active'
+      ) {
+        setResumeEpoch(n => n + 1);
+      } else if (nextState === 'background') {
+        setSettings(prev =>
+          prev.generatorType !== 'off' ? { ...prev, generatorType: 'off' } : prev,
+        );
+      }
+      prevAppState = nextState;
+    });
+    return () => sub.remove();
+  }, []);
+
+  // Start / stop live microphone capture when tab is focused using owner token
   useEffect(() => {
     if (!isFocused) {
-      DSPAudioEngine.stopLiveCapture();
-      DSPAudioEngine.stopSignalGenerator();
+      DSPAudioEngine.releaseLiveCapture(RTA_OWNER);
+      DSPAudioEngine.releaseSignalGenerator(RTA_OWNER);
       setSettings(prev =>
         prev.generatorType !== 'off' ? { ...prev, generatorType: 'off' } : prev,
       );
@@ -103,8 +125,11 @@ export const RtaScreen: React.FC = () => {
 
       try {
         setCaptureError(null);
-        const startInfo = await DSPAudioEngine.startLiveCapture(2048);
-        if (!active) return;
+        const startInfo = await DSPAudioEngine.acquireLiveCapture(RTA_OWNER, 2048);
+        if (!active) {
+          DSPAudioEngine.releaseLiveCapture(RTA_OWNER);
+          return;
+        }
         setIsUnprocessedStream(startInfo.isUnprocessed);
 
         frameSub = DSPAudioEngine.onAudioFrame(ev => {
@@ -132,7 +157,14 @@ export const RtaScreen: React.FC = () => {
         });
 
         errSub = DSPAudioEngine.onAudioError(e => {
-          if (active) setCaptureError(e.message);
+          if (active) {
+            setCaptureError(e.message);
+            setSettings(prev =>
+              prev.generatorType !== 'off'
+                ? { ...prev, generatorType: 'off' }
+                : prev,
+            );
+          }
         });
       } catch (err: any) {
         if (active) {
@@ -145,11 +177,12 @@ export const RtaScreen: React.FC = () => {
       active = false;
       frameSub?.remove();
       errSub?.remove();
-      DSPAudioEngine.stopLiveCapture();
+      DSPAudioEngine.releaseLiveCapture(RTA_OWNER);
+      DSPAudioEngine.releaseSignalGenerator(RTA_OWNER);
     };
-  }, [isFocused, micPermissionGranted, requestMicPermission]);
+  }, [isFocused, micPermissionGranted, requestMicPermission, resumeEpoch]);
 
-  // Manage built-in test signal generator
+  // Manage built-in test signal generator via serialized owner-scoped bridge (eliminates rapid-tap state desync)
   const applyGenerator = useCallback(
     async (
       type: GeneratorSignalType,
@@ -164,16 +197,9 @@ export const RtaScreen: React.FC = () => {
       }));
       try {
         if (type === 'off') {
-          await DSPAudioEngine.stopSignalGenerator();
-        } else if (settingsRef.current.generatorType === 'off') {
-          await DSPAudioEngine.startSignalGenerator({
-            type,
-            frequencyHz: freqHz,
-            volume: vol,
-            channel: 'stereo',
-          });
+          await DSPAudioEngine.releaseSignalGenerator(RTA_OWNER);
         } else {
-          await DSPAudioEngine.updateSignalGenerator({
+          await DSPAudioEngine.setOwnedSignalGenerator(RTA_OWNER, {
             type,
             frequencyHz: freqHz,
             volume: vol,
@@ -181,6 +207,7 @@ export const RtaScreen: React.FC = () => {
           });
         }
       } catch (err: any) {
+        setSettings(prev => ({ ...prev, generatorType: 'off' }));
         setCaptureError(err?.message ?? 'Signal generator error');
       }
     },

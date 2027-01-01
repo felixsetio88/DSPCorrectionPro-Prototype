@@ -14,6 +14,15 @@ const KEYS = {
   CUSTOM_TARGET: '@dsppro/custom_target_v1',
 };
 
+// Serialize read-modify-write storage mutations so rapid UI steppers or concurrent saves never race
+let storageWriteChain: Promise<any> = Promise.resolve();
+
+function enqueueStorageMutation<T>(fn: () => Promise<T>): Promise<T> {
+  const next = storageWriteChain.then(fn, fn);
+  storageWriteChain = next.catch(() => undefined);
+  return next;
+}
+
 export async function loadThemePreference(): Promise<ThemeMode> {
   try {
     const val = await AsyncStorage.getItem(KEYS.THEME);
@@ -24,7 +33,9 @@ export async function loadThemePreference(): Promise<ThemeMode> {
 }
 
 export async function saveThemePreference(mode: ThemeMode): Promise<void> {
-  await AsyncStorage.setItem(KEYS.THEME, mode);
+  return enqueueStorageMutation(async () => {
+    await AsyncStorage.setItem(KEYS.THEME, mode);
+  });
 }
 
 export async function loadMicCalibrations(): Promise<
@@ -43,13 +54,15 @@ export async function loadMicCalibrations(): Promise<
 export async function saveMicCalibrationProfile(
   profile: MicCalibrationProfile,
 ): Promise<Record<string, MicCalibrationProfile>> {
-  const existing = await loadMicCalibrations();
-  const updated = {
-    ...existing,
-    [profile.micId]: profile,
-  };
-  await AsyncStorage.setItem(KEYS.MIC_CALIBRATIONS, JSON.stringify(updated));
-  return updated;
+  return enqueueStorageMutation(async () => {
+    const existing = await loadMicCalibrations();
+    const updated = {
+      ...existing,
+      [profile.micId]: profile,
+    };
+    await AsyncStorage.setItem(KEYS.MIC_CALIBRATIONS, JSON.stringify(updated));
+    return updated;
+  });
 }
 
 export async function loadHistoryItems(): Promise<HistoryItem[]> {
@@ -66,38 +79,44 @@ export async function loadHistoryItems(): Promise<HistoryItem[]> {
 export async function upsertHistoryItem(
   item: HistoryItem,
 ): Promise<HistoryItem[]> {
-  const existing = await loadHistoryItems();
-  const idx = existing.findIndex(x => x.id === item.id);
-  let next: HistoryItem[];
-  if (idx >= 0) {
-    next = [...existing];
-    next[idx] = item;
-  } else {
-    next = [item, ...existing];
-  }
-  await AsyncStorage.setItem(KEYS.HISTORY, JSON.stringify(next));
-  return next;
+  return enqueueStorageMutation(async () => {
+    const existing = await loadHistoryItems();
+    const idx = existing.findIndex(x => x.id === item.id);
+    let next: HistoryItem[];
+    if (idx >= 0) {
+      next = [...existing];
+      next[idx] = item;
+    } else {
+      next = [item, ...existing];
+    }
+    await AsyncStorage.setItem(KEYS.HISTORY, JSON.stringify(next));
+    return next;
+  });
 }
 
 export async function renameHistoryItem(
   id: string,
   newName: string,
 ): Promise<HistoryItem[]> {
-  const existing = await loadHistoryItems();
-  const trimmed = newName.trim();
-  if (!trimmed) return existing;
-  const next = existing.map(item =>
-    item.id === id ? { ...item, name: trimmed } : item,
-  );
-  await AsyncStorage.setItem(KEYS.HISTORY, JSON.stringify(next));
-  return next;
+  return enqueueStorageMutation(async () => {
+    const existing = await loadHistoryItems();
+    const trimmed = newName.trim();
+    if (!trimmed) return existing;
+    const next = existing.map(item =>
+      item.id === id ? { ...item, name: trimmed } : item,
+    );
+    await AsyncStorage.setItem(KEYS.HISTORY, JSON.stringify(next));
+    return next;
+  });
 }
 
 export async function deleteHistoryItem(id: string): Promise<HistoryItem[]> {
-  const existing = await loadHistoryItems();
-  const next = existing.filter(item => item.id !== id);
-  await AsyncStorage.setItem(KEYS.HISTORY, JSON.stringify(next));
-  return next;
+  return enqueueStorageMutation(async () => {
+    const existing = await loadHistoryItems();
+    const next = existing.filter(item => item.id !== id);
+    await AsyncStorage.setItem(KEYS.HISTORY, JSON.stringify(next));
+    return next;
+  });
 }
 
 export async function loadCustomTargetPoints(): Promise<CustomTargetPoint[]> {
@@ -116,5 +135,7 @@ export async function loadCustomTargetPoints(): Promise<CustomTargetPoint[]> {
 export async function saveCustomTargetPoints(
   points: CustomTargetPoint[],
 ): Promise<void> {
-  await AsyncStorage.setItem(KEYS.CUSTOM_TARGET, JSON.stringify(points));
+  return enqueueStorageMutation(async () => {
+    await AsyncStorage.setItem(KEYS.CUSTOM_TARGET, JSON.stringify(points));
+  });
 }

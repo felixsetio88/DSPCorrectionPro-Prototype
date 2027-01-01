@@ -185,7 +185,8 @@ export function analyzeRecordedSweep(
 
   // Convert unity transfer function (|H(f)| = 1 when recorded sweep amplitude == stimulus amplitude)
   // back to actual acoustic SPL level using stimulus RMS power ((amplitude^2)/2)
-  const stimRmsSq = (0.82 * 0.82) * 0.5;
+  const stimAmp = stimulus.amplitude ?? 0.82;
+  const stimRmsSq = stimAmp * stimAmp * 0.5;
   for (let k = 0; k < numBins; k++) {
     const hSq = irR[k] * irR[k] + irI[k] * irI[k];
     magSq[k] = hSq * stimRmsSq;

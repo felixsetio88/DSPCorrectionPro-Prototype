@@ -214,22 +214,20 @@ export function generateTuningReportPdfBase64(report: TuningReport): {
   p1.text('DSPCorrectionPro - Acoustic Tuning Report', 36, 30, 16, true);
   p1.setFillRgb(0.75, 0.82, 0.9);
   const dateStr = new Date(report.createdAt).toLocaleString();
-  p1.text(
-    `${report.name}   |   ${dateStr}   |   Target: ${report.targetCurveLabel}`,
-    36,
-    50,
-    9.5,
-    false,
-  );
-  p1.text(
-    `Mic: ${report.micName}${
-      report.micCalFileName ? ` (Cal: ${report.micCalFileName})` : ' (Uncalibrated response)'
-    }   |   Subwoofer: ${report.hasSubwoofer ? 'Installed' : 'None'}`,
-    36,
-    64,
-    8.5,
-    false,
-  );
+  const safeReportName =
+    report.name.length > 36 ? `${report.name.slice(0, 33)}...` : report.name;
+  const headerLine1 = `${safeReportName}   |   ${dateStr}   |   Target: ${report.targetCurveLabel}`;
+  p1.text(headerLine1.slice(0, 108), 36, 50, 9.2, false);
+
+  const calSummary = report.micCalFileName
+    ? ` (Cal: ${report.micCalFileName})`
+    : report.isSplCalibrated
+    ? ' (SPL Offset Calibrated)'
+    : ' (Uncalibrated response)';
+  const headerLine2 = `Mic: ${report.micName}${calSummary}   |   Subwoofer: ${
+    report.hasSubwoofer ? 'Installed' : 'None'
+  }`;
+  p1.text(headerLine2.slice(0, 118), 36, 64, 8.5, false);
 
   // Section 1: Frequency Response Graph (Before vs After vs Target)
   p1.setFillRgb(0.1, 0.13, 0.18);
@@ -351,10 +349,11 @@ export function generateTuningReportPdfBase64(report: TuningReport): {
   }
 
   // Section 4: Head-Unit Equalizer Settings Table
+  const passCount = Math.max(1, report.passes.length);
   p1.setFillRgb(0.08, 0.12, 0.18);
   p1.text(
-    `4. Head Unit Equalizer Settings (${report.finalEqBands.length}-Band, ${report.passes.length} Measurement Pass${
-      report.passes.length === 1 ? '' : 'es'
+    `4. Head Unit Equalizer Settings (${report.finalEqBands.length}-Band, ${passCount} Measurement Pass${
+      passCount === 1 ? '' : 'es'
     })`,
     36,
     474,

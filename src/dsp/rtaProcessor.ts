@@ -32,6 +32,8 @@ export class RtaRealtimeProcessor {
   private peakDb: Float64Array = new Float64Array(0);
   private peakHoldTimestampMs: Float64Array = new Float64Array(0);
   private lastResolution: OctaveResolution | null = null;
+  private lastWeighting: WeightingMode | null = null;
+  private lastCalKey = '';
   private lastSampleRate = 0;
   private lastFrameTimeMs = 0;
 
@@ -75,7 +77,6 @@ export class RtaRealtimeProcessor {
       this.filledSamples = Math.min(this.fftSize, this.filledSamples + hopLen);
     }
 
-    // Require at least 2048 real samples before producing initial spectrum
     if (this.filledSamples < Math.min(2048, this.fftSize)) {
       return null;
     }
@@ -100,6 +101,15 @@ export class RtaRealtimeProcessor {
     );
 
     const numBands = freqsHz.length;
+    const calKey = `${options.splOffsetDb ?? 0}:${options.micCalPoints?.length ?? 0}:${
+      options.micCalPoints?.[0]?.offsetDb ?? 0
+    }`;
+
+    const dtSec =
+      this.lastFrameTimeMs > 0
+        ? Math.max(0.01, Math.min(0.5, (timestampMs - this.lastFrameTimeMs) / 1000))
+        : hopLen / sampleRate;
+
     if (
       this.avgPower.length !== numBands ||
       this.lastResolution !== options.resolution ||
@@ -110,13 +120,17 @@ export class RtaRealtimeProcessor {
       this.peakDb = new Float64Array(numBands).fill(-20);
       this.peakHoldTimestampMs = new Float64Array(numBands).fill(timestampMs);
       this.lastResolution = options.resolution;
+      this.lastWeighting = options.weighting;
+      this.lastCalKey = calKey;
       this.lastSampleRate = sampleRate;
     } else {
-      // Energy-domain temporal averaging
-      const dtSec =
-        this.lastFrameTimeMs > 0
-          ? Math.max(0.01, Math.min(0.5, (timestampMs - this.lastFrameTimeMs) / 1000))
-          : hopLen / sampleRate;
+      // Reset peak hold whenever weighting (Z <-> A <-> C) or mic calibration changes
+      if (this.lastWeighting !== options.weighting || this.lastCalKey !== calKey) {
+        this.peakDb.fill(-20);
+        this.peakHoldTimestampMs.fill(timestampMs);
+        this.lastWeighting = options.weighting;
+        this.lastCalKey = calKey;
+      }
 
       if (options.averaging === 'infinite') {
         this.avgCount += 1;
@@ -130,7 +144,7 @@ export class RtaRealtimeProcessor {
             ? 0.125
             : options.averaging === 'slow'
             ? 1.0
-            : 0.42; // exponential smooth
+            : 0.42;
         const alpha = 1.0 - Math.exp(-dtSec / tau);
         for (let i = 0; i < numBands; i++) {
           this.avgPower[i] += alpha * (powerValues[i] - this.avgPower[i]);
@@ -139,10 +153,6 @@ export class RtaRealtimeProcessor {
       }
     }
 
-    const dtSec =
-      this.lastFrameTimeMs > 0
-        ? Math.max(0.01, Math.min(0.5, (timestampMs - this.lastFrameTimeMs) / 1000))
-        : hopLen / sampleRate;
     this.lastFrameTimeMs = timestampMs;
 
     const totalSplOffset =
@@ -179,7 +189,6 @@ export class RtaRealtimeProcessor {
         midCount++;
       }
 
-      // Peak hold update
       if (options.peakHold === 'off') {
         this.peakDb[i] = clampedSpl;
         this.peakHoldTimestampMs[i] = timestampMs;

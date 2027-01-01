@@ -434,4 +434,227 @@ describe('DSPCorrectionPro End-to-End Real Signal Processing Pipeline', () => {
     expect(rawPdfString.includes('Test Civic Type-R DSP Tune')).toBe(true);
     expect(rawPdfString.trim().endsWith('%%EOF')).toBe(true);
   });
+
+  test('Regression: 0°/180° polarity check preserves 50–75 Hz band even with 300 ms trailing post-roll silence', () => {
+    const sr = 48000;
+    const preRoll = Math.round(sr * 0.16);
+    const postRoll = Math.round(sr * 0.3); // 14,400 samples trailing silence (total > 55k > 32,768)
+    const { monoBurst, lowHz, highHz } = generatePolarityCrossoverStimulus(sr, 80);
+
+    // Construct two recordings identical above 75 Hz, differing ONLY in the first half (50–73 Hz)
+    const halfIdx = Math.floor(monoBurst.length * 0.48);
+    const recCancelledLow = new Float32Array(preRoll + monoBurst.length + postRoll);
+    const recSummedLow = new Float32Array(preRoll + monoBurst.length + postRoll);
+
+    for (let i = 0; i < recSummedLow.length; i++) {
+      const n = Math.sin(i * 1.91) * 0.0003;
+      recCancelledLow[i] = n;
+      recSummedLow[i] = n;
+    }
+    for (let i = 0; i < monoBurst.length; i++) {
+      const lowBandGain0 = i < halfIdx ? 0.12 : 0.45;
+      const lowBandGain180 = i < halfIdx ? 0.72 : 0.45;
+      recCancelledLow[preRoll + i] += monoBurst[i] * lowBandGain0;
+      recSummedLow[preRoll + i] += monoBurst[i] * lowBandGain180;
+    }
+
+    const m0 = measureCrossoverBandLevelDb(
+      recCancelledLow,
+      preRoll,
+      sr,
+      lowHz,
+      highHz,
+      120,
+      monoBurst.length,
+    );
+    const m180 = measureCrossoverBandLevelDb(
+      recSummedLow,
+      preRoll,
+      sr,
+      lowHz,
+      highHz,
+      120,
+      monoBurst.length,
+    );
+
+    expect(m0.ok).toBe(true);
+    expect(m180.ok).toBe(true);
+    // Because 50–73 Hz is preserved (not sliced off by a trailing 32,768-sample window), 180° must clearly win!
+    const pol = compareSubwooferPolarity(m0.bandDb, m180.bandDb);
+    expect(pol.recommendedPhase).toBe(180);
+    expect(pol.gainDifferenceDb).toBeGreaterThan(2.5);
+  });
+
+  test('Regression: High-amplitude 45 Hz engine idle rumble does not reject clean 1.6–9.6 kHz door timing chirps', () => {
+    const sr = 48000;
+    const stim = generateHighFreqTimingPairStimulus(sr);
+    const preRoll = Math.round(sr * 0.2);
+    const postRoll = Math.round(sr * 0.3);
+    const hwLatMs = 8.0;
+    const flLag = Math.round(((2.5 + hwLatMs) / 1000) * sr);
+    const frLag = Math.round(((4.1 + hwLatMs) / 1000) * sr);
+
+    const rec = new Float32Array(preRoll + stim.left.length + postRoll);
+    // Strong 45 Hz + 62 Hz engine idle rumble (amplitude 0.35, louder broadband than the 0.18 chirp!)
+    for (let i = 0; i < rec.length; i++) {
+      rec[i] =
+        0.25 * Math.sin((2 * Math.PI * 45 * i) / sr) +
+        0.12 * Math.sin((2 * Math.PI * 62 * i) / sr);
+    }
+    for (let i = 0; i < stim.referenceChirp.length; i++) {
+      const s = stim.referenceChirp[i] * 0.18;
+      rec[preRoll + stim.leftStartSample + flLag + i] += s;
+      rec[preRoll + stim.rightStartSample + frLag + i] += s;
+    }
+
+    const res = analyzeStereoPairRecording(rec, preRoll, hwLatMs, stim);
+    expect(res.ok).toBe(true);
+    expect(res.rightArrivalMs - res.leftArrivalMs).toBeCloseTo(1.6, 1);
+  });
+
+  test('Regression: Subwoofer 50–80 Hz delay estimation does not jump 15–25 ms early onto narrowband correlation sidelobes', () => {
+    const sr = 48000;
+    const subStim = generateSubwooferTimingStimulus(sr);
+    const preRoll = Math.round(sr * 0.2);
+    const hwOffset = Math.round(0.012 * sr); // 12.0 ms OS latency
+    const flAcoustic = Math.round(0.0025 * sr); // 2.5 ms FL
+    const subAcoustic = Math.round(0.0075 * sr); // 7.5 ms Sub (true sub arrival)
+
+    const rec = new Float32Array(
+      preRoll + subStim.left.length + Math.round(sr * 0.3),
+    );
+    for (let i = 0; i < rec.length; i++) {
+      rec[i] = Math.sin(i * 1.37) * 0.0008;
+    }
+    for (let i = 0; i < subStim.anchorChirp.length; i++) {
+      rec[preRoll + subStim.anchorStartSample + hwOffset + flAcoustic + i] +=
+        subStim.anchorChirp[i] * 0.45;
+    }
+    const trunkWallRefl = Math.round(0.0024 * sr); // 2.4 ms (~41 cm rear trunk boundary loading)
+    const cabinRefl = Math.round(0.0165 * sr); // 16.5 ms (~2.8 m cabin longitudinal bounce)
+    for (let i = 0; i < subStim.subBurst.length; i++) {
+      const baseIdx = preRoll + subStim.subStartSample + hwOffset + subAcoustic + i;
+      rec[baseIdx] += subStim.subBurst[i] * 0.55;
+      if (baseIdx + trunkWallRefl < rec.length) {
+        rec[baseIdx + trunkWallRefl] += subStim.subBurst[i] * 0.25;
+      }
+      if (baseIdx + cabinRefl < rec.length) {
+        rec[baseIdx + cabinRefl] += subStim.subBurst[i] * 0.22;
+      }
+    }
+
+    const subRes = analyzeSubwooferRecording(rec, preRoll, 12, subStim, 2.5);
+    expect(subRes.ok).toBe(true);
+    // Must stay near true acoustic arrival (7.5–10.5 ms including trunk boundary loading) and NEVER snap 15–22 ms early onto a sidelobe
+    expect(subRes.subArrivalMs).toBeGreaterThan(6.8);
+    expect(subRes.subArrivalMs).toBeLessThan(11.5);
+  });
+
+  test('Regression: Multi-pass EQ optimization with lockedReferenceLevelDb does not ratchet cumulative gains downward', () => {
+    const eqBandsHz = getDefaultEqFrequencies('10');
+    // Simulate a curve that already had Pass 1 peaks cut and is now nearly flat around 78.0 dB
+    const baseCurve = Array.from({ length: 120 }, (_, idx) => {
+      const f = 20 * Math.pow(1000, idx / 119);
+      const bump = 4.0 * Math.exp(-Math.pow(Math.log2(f / 250) / 0.4, 2));
+      return { freqHz: f, db: 78.0 + bump };
+    });
+
+    const pass1 = solveHeadUnitEqCorrection(baseCurve, eqBandsHz, 'flat');
+    expect(pass1.referenceLevelDb).toBeCloseTo(78.0, 0);
+
+    // Apply Pass 1 projected curve as Pass 2 measured input, locking Pass 1's referenceLevelDb
+    const pass2 = solveHeadUnitEqCorrection(
+      pass1.projectedAfterCurve,
+      eqBandsHz,
+      'flat',
+      undefined,
+      {
+        previousCumulativeBands: pass1.cumulativeBands,
+        lockedReferenceLevelDb: pass1.referenceLevelDb,
+      },
+    );
+
+    const pass3 = solveHeadUnitEqCorrection(
+      pass2.projectedAfterCurve,
+      eqBandsHz,
+      'flat',
+      undefined,
+      {
+        previousCumulativeBands: pass2.cumulativeBands,
+        lockedReferenceLevelDb: pass1.referenceLevelDb,
+      },
+    );
+
+    expect(pass2.referenceLevelDb).toBeCloseTo(pass1.referenceLevelDb, 5);
+    expect(pass3.referenceLevelDb).toBeCloseTo(pass1.referenceLevelDb, 5);
+
+    const avgGain1 =
+      pass1.cumulativeBands.reduce((s, b) => s + b.gainDb, 0) /
+      pass1.cumulativeBands.length;
+    const avgGain3 =
+      pass3.cumulativeBands.reduce((s, b) => s + b.gainDb, 0) /
+      pass3.cumulativeBands.length;
+
+    // Average gain must NOT drift negative across passes
+    expect(Math.abs(avgGain3 - avgGain1)).toBeLessThan(0.35);
+  });
+
+  test('Regression: SPL processor ignores hardware warmup zeros for minDb, reports true IEC L_peak, and exposes weightedDbfs', () => {
+    const sr = 48000;
+    const proc = new SplRealtimeProcessor(sr, 'A', 'fast');
+
+    // Feed 2,048 hardware startup zeros (~42 ms < 120 ms warmup)
+    const warmupZeros = new Float32Array(2048);
+    const r0 = proc.processBlock(warmupZeros, 100);
+    expect(r0.minDb).toBe(0);
+
+    // Now feed 0.5 s of 100 Hz sine wave with peak amplitude 0.5 (-6.02 dBFS peak, -9.03 dBFS RMS)
+    const sine100 = new Float32Array(sr / 2);
+    for (let i = 0; i < sine100.length; i++) {
+      sine100[i] = 0.5 * Math.sin((2 * Math.PI * 100 * i) / sr);
+    }
+    const r1 = proc.processBlock(sine100, 100);
+
+    // minDb must NOT be poisoned to 0.0 dB by the leading warmup zeros!
+    expect(r1.minDb).toBeGreaterThan(65);
+    // For a pure steady sine wave, true instantaneous L_peak is +3.01 dB above RMS (currentDb)
+    expect(r1.peakDb - r1.currentDb).toBeCloseTo(3.01, 0);
+    // Under A-weighting at 100 Hz (-19.1 dB), weightedDbfs must reflect the -19.1 dB filter attenuation vs rawDbfs
+    expect(r1.weightedDbfs - r1.rawDbfs).toBeCloseTo(-19.1, 0);
+  });
+
+  test('Regression: RTA processor resets infinite peak-hold immediately when switching Z -> A weighting', () => {
+    const sr = 48000;
+    const N = 8192;
+    const rta = new RtaRealtimeProcessor(N);
+
+    // Strong 60 Hz bass tone
+    const bass = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      bass[i] = 0.6 * Math.sin((2 * Math.PI * 60 * i) / sr);
+    }
+
+    const frameZ = rta.pushSamplesAndCompute(bass, sr, 100, {
+      resolution: '1/3',
+      weighting: 'Z',
+      averaging: 'fast',
+      peakHold: 'infinite',
+    })!;
+    const peak63Z = frameZ.peakHold.reduce((best, b) =>
+      Math.abs(b.freqHz - 63) < Math.abs(best.freqHz - 63) ? b : best,
+    );
+
+    // Switch weighting to 'A' (~-26 dB at 60 Hz): old Z-weighted peak must NOT remain stuck!
+    const frameA = rta.pushSamplesAndCompute(bass, sr, 100, {
+      resolution: '1/3',
+      weighting: 'A',
+      averaging: 'fast',
+      peakHold: 'infinite',
+    })!;
+    const peak63A = frameA.peakHold.reduce((best, b) =>
+      Math.abs(b.freqHz - 63) < Math.abs(best.freqHz - 63) ? b : best,
+    );
+
+    expect(peak63Z.db - peak63A.db).toBeGreaterThan(20);
+  });
 });

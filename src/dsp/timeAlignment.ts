@@ -4,7 +4,7 @@ import {
   SpeakerChannelId,
 } from '../types';
 import {
-  computeSingleSidedPowerSpectrum,
+  applyTukeyFadeInPlace,
   fftInPlace,
   nextPowerOfTwo,
 } from './fft';
@@ -26,32 +26,59 @@ export interface ArrivalEstimate {
   confidence: number;
 }
 
-function computeRmsSlice(
-  arr: Float32Array,
-  start: number,
-  end: number,
+/**
+ * Computes mean-square signal energy restricted to [bandLowHz, bandHighHz] via Parseval's theorem.
+ * Immune to out-of-band noise (e.g. 30-100 Hz engine idle rumble during a 1.6-9.6 kHz door chirp).
+ */
+export function computeInBandMeanSquare(
+  slice: Float32Array,
+  sampleRate: number,
+  bandLowHz: number,
+  bandHighHz: number,
 ): number {
-  const s = Math.max(0, start);
-  const e = Math.min(arr.length, end);
-  const count = e - s;
-  if (count <= 0) return 0;
-  let sumSq = 0;
-  for (let i = s; i < e; i++) {
-    const v = arr[i];
-    sumSq += v * v;
+  const len = slice.length;
+  if (len < 16) return 0;
+
+  // Copy & gently edge-taper 5% so out-of-band DC/LF step discontinuities don't leak into high-frequency bins
+  const tapered = new Float32Array(slice);
+  const fade = Math.max(4, Math.round(len * 0.05));
+  applyTukeyFadeInPlace(tapered, fade, fade);
+
+  const N = nextPowerOfTwo(Math.max(256, len));
+  const real = new Float64Array(N);
+  const imag = new Float64Array(N);
+
+  let mean = 0;
+  for (let i = 0; i < len; i++) mean += tapered[i];
+  mean /= len;
+  for (let i = 0; i < len; i++) real[i] = tapered[i] - mean;
+
+  fftInPlace(real, imag, false);
+
+  const df = sampleRate / N;
+  const nyqBin = N >> 1;
+  const kLo = Math.max(1, Math.floor(bandLowHz / df));
+  const kHi = Math.min(nyqBin - 1, Math.ceil(bandHighHz / df));
+  if (kHi < kLo) return 0;
+
+  let twoSidedSpecEnergy = 0;
+  for (let k = kLo; k <= kHi; k++) {
+    twoSidedSpecEnergy += 2.0 * (real[k] * real[k] + imag[k] * imag[k]);
   }
-  return Math.sqrt(sumSq / count);
+
+  // Parseval: sum(x[n]^2) = (1/N) * sum(|X[k]|^2); mean-square over len active samples divides by len
+  return twoSidedSpecEnergy / (N * len);
 }
 
 /**
  * Estimates exact acoustic arrival lag (in samples relative to searchSegment[0])
- * using frequency-band-restricted matched-filter + partial PHAT whitening and
- * Hilbert analytic envelope first-wavefront detection with parabolic sub-sample interpolation.
+ * using frequency-band-restricted matched-filter + partial PHAT whitening,
+ * in-band SNR verification, and Hilbert analytic envelope detection with parabolic sub-sample interpolation.
  */
 export function estimateArrivalLagSamples(
   searchSegment: Float32Array,
   referenceTemplate: Float32Array,
-  noiseRms: number,
+  noiseSegmentOrRms: Float32Array | number,
   sampleRate: number,
   bandLowHz: number,
   bandHighHz: number,
@@ -70,39 +97,6 @@ export function estimateArrivalLagSamples(
     };
   }
 
-  // Check peak window RMS vs ambient noise floor RMS
-  let maxWindowRms = 0;
-  const step = Math.max(32, Math.floor(refLen / 4));
-  for (let pos = 0; pos + refLen <= segLen; pos += step) {
-    const rms = computeRmsSlice(searchSegment, pos, pos + refLen);
-    if (rms > maxWindowRms) maxWindowRms = rms;
-  }
-
-  if (maxWindowRms < 1e-5) {
-    return {
-      ok: false,
-      reason:
-        'No test tone detected on microphone (signal silent). Check volume and head unit fader.',
-      lagSamples: 0,
-      snrDb: 0,
-      confidence: 0,
-    };
-  }
-
-  const effectiveNoise = Math.max(1e-6, noiseRms);
-  const snrDb = 20 * Math.log10(maxWindowRms / effectiveNoise);
-  if (snrDb < 5.5) {
-    return {
-      ok: false,
-      reason: `Test signal SNR is too low (${snrDb.toFixed(
-        1,
-      )} dB above cabin noise). Raise head unit volume slightly and retry.`,
-      lagSamples: 0,
-      snrDb,
-      confidence: 0,
-    };
-  }
-
   const N = nextPowerOfTwo(segLen + refLen);
   const segR = new Float64Array(N);
   const segI = new Float64Array(N);
@@ -116,7 +110,7 @@ export function estimateArrivalLagSamples(
   fftInPlace(refR, refI, false);
 
   // Build single-sided analytic cross-spectrum (2x positive frequencies, 0 negative frequencies)
-  // restricted to [bandLowHz, bandHighHz] so out-of-band engine/road noise is rejected!
+  // restricted to [bandLowHz, bandHighHz] so out-of-band engine/road noise is rejected
   const corrR = new Float64Array(N);
   const corrI = new Float64Array(N);
   const df = sampleRate / N;
@@ -124,7 +118,6 @@ export function estimateArrivalLagSamples(
   const kHigh = Math.min((N >> 1) - 1, Math.ceil(bandHighHz / df));
 
   for (let k = kLow; k <= kHigh; k++) {
-    // Cross-spectrum G_xy = Seg[k] * conj(Ref[k])
     const prodR = segR[k] * refR[k] + segI[k] * refI[k];
     const prodI = segI[k] * refR[k] - segR[k] * refI[k];
     const mag = Math.hypot(prodR, prodI);
@@ -135,7 +128,6 @@ export function estimateArrivalLagSamples(
 
   fftInPlace(corrR, corrI, true);
 
-  // Compute analytic correlation envelope |z[lag]| across valid causal lags [0, searchLimit]
   const searchLimit = Math.min(
     segLen - Math.floor(refLen * 0.5),
     maxExpectedLagSamples,
@@ -145,7 +137,7 @@ export function estimateArrivalLagSamples(
       ok: false,
       reason: 'Insufficient search window for delay estimation.',
       lagSamples: 0,
-      snrDb,
+      snrDb: 0,
       confidence: 0,
     };
   }
@@ -165,6 +157,53 @@ export function estimateArrivalLagSamples(
     }
   }
 
+  // Evaluate in-band signal power at the detected arrival window [globalMaxIdx, globalMaxIdx + refLen]
+  const winEnd = Math.min(segLen, globalMaxIdx + refLen);
+  const arrivalWindow = searchSegment.subarray(globalMaxIdx, winEnd);
+  const sigBandMeanSq = computeInBandMeanSquare(
+    arrivalWindow,
+    sampleRate,
+    bandLowHz,
+    bandHighHz,
+  );
+
+  if (sigBandMeanSq < 1e-10 || globalMaxVal <= 1e-12) {
+    return {
+      ok: false,
+      reason:
+        'No test tone detected on microphone (signal silent). Check volume and head unit fader.',
+      lagSamples: 0,
+      snrDb: 0,
+      confidence: 0,
+    };
+  }
+
+  const noiseBandMeanSq =
+    typeof noiseSegmentOrRms === 'number'
+      ? Math.max(1e-12, noiseSegmentOrRms * noiseSegmentOrRms)
+      : Math.max(
+          1e-12,
+          computeInBandMeanSquare(
+            noiseSegmentOrRms,
+            sampleRate,
+            bandLowHz,
+            bandHighHz,
+          ),
+        );
+
+  const snrDb = 10 * Math.log10(sigBandMeanSq / noiseBandMeanSq);
+  if (snrDb < 5.5) {
+    return {
+      ok: false,
+      reason: `Test signal SNR is too low (${snrDb.toFixed(
+        1,
+      )} dB above in-band cabin noise). Raise head unit volume slightly and retry.`,
+      lagSamples: 0,
+      snrDb,
+      confidence: 0,
+    };
+  }
+
   const meanEnv = sumEnv / Math.max(1, searchLimit);
   const crestRatio = globalMaxVal / Math.max(1e-12, meanEnv);
   if (crestRatio < 3.2) {
@@ -178,21 +217,27 @@ export function estimateArrivalLagSamples(
     };
   }
 
-  // First-arriving direct wavefront search: scan earlier local peaks within 25 ms before globalMaxIdx
-  // that exceed 62% of globalMaxVal (prevents locking onto a strong windshield reflection!)
-  const lookbackSamples = Math.round(sampleRate * 0.025);
-  const scanStart = Math.max(1, globalMaxIdx - lookbackSamples);
-  const directThreshold = globalMaxVal * 0.62;
+  // First-arriving direct wavefront search ONLY for wideband high-frequency chirps (bandwidth >= 1500 Hz).
+  // For narrowband 50-80 Hz subwoofer bursts (~33 ms correlation envelope lobe), early sidelobes can exceed 62%
+  // and cabin dimensions are sub-wavelength, so globalMaxIdx is the true group arrival peak!
   let chosenIdx = globalMaxIdx;
+  const bandwidthHz = bandHighHz - bandLowHz;
+  if (bandwidthHz >= 1500) {
+    const lookbackSamples = Math.round(sampleRate * 0.022);
+    const minSeparationSamples = Math.max(2, Math.ceil((2.0 * sampleRate) / bandwidthHz));
+    const scanStart = Math.max(1, globalMaxIdx - lookbackSamples);
+    const scanEnd = Math.max(scanStart, globalMaxIdx - minSeparationSamples);
+    const directThreshold = globalMaxVal * 0.62;
 
-  for (let i = scanStart; i < globalMaxIdx; i++) {
-    if (
-      env[i] >= directThreshold &&
-      env[i] >= env[i - 1] &&
-      env[i] >= env[i + 1]
-    ) {
-      chosenIdx = i;
-      break;
+    for (let i = scanStart; i < scanEnd; i++) {
+      if (
+        env[i] >= directThreshold &&
+        env[i] >= env[i - 1] &&
+        env[i] >= env[i + 1]
+      ) {
+        chosenIdx = i;
+        break;
+      }
     }
   }
 
@@ -239,18 +284,20 @@ export function analyzeStereoPairRecording(
   stimulus: StereoPairTimingStimulus,
 ): PairTimingAnalysisResult {
   const sr = stimulus.sampleRate;
-  const noiseRms = computeRmsSlice(recorded, 0, preRollSamples);
-  const maxPropagationSamples = Math.round(sr * 0.25); // up to 250 ms (covers wired/USB + cabin)
+  const noiseSeg = recorded.subarray(0, Math.max(0, Math.min(recorded.length, preRollSamples)));
+  const maxPropagationSamples = Math.round(sr * 0.25);
 
-  // Left channel search window begins at preRollSamples + leftStartSample
   const leftOrigin = preRollSamples + stimulus.leftStartSample;
-  const leftEnd = Math.min(recorded.length, preRollSamples + stimulus.rightStartSample - Math.round(sr * 0.02));
+  const leftEnd = Math.min(
+    recorded.length,
+    preRollSamples + stimulus.rightStartSample - Math.round(sr * 0.02),
+  );
   const leftSeg = recorded.subarray(leftOrigin, Math.max(leftOrigin, leftEnd));
 
   const leftEst = estimateArrivalLagSamples(
     leftSeg,
     stimulus.referenceChirp,
-    noiseRms,
+    noiseSeg,
     sr,
     1400,
     10500,
@@ -270,14 +317,13 @@ export function analyzeStereoPairRecording(
     };
   }
 
-  // Right channel search window begins at preRollSamples + rightStartSample
   const rightOrigin = preRollSamples + stimulus.rightStartSample;
   const rightSeg = recorded.subarray(rightOrigin);
 
   const rightEst = estimateArrivalLagSamples(
     rightSeg,
     stimulus.referenceChirp,
-    noiseRms,
+    noiseSeg,
     sr,
     1400,
     10500,
@@ -300,8 +346,6 @@ export function analyzeStereoPairRecording(
   const rawLeftMs = (leftEst.lagSamples / sr) * 1000;
   const rawRightMs = (rightEst.lagSamples / sr) * 1000;
 
-  // Subtract common hardware I/O latency while keeping relative difference (rawRightMs - rawLeftMs) 100% intact,
-  // and clamp floor to a physically plausible minimum cabin distance (0.8 ms ~ 27 cm)
   const minRaw = Math.min(rawLeftMs, rawRightMs);
   const commonOffsetToSubtract = Math.min(hardwareLatencyMs, Math.max(0, minRaw - 0.9));
 
@@ -337,18 +381,20 @@ export function analyzeSubwooferRecording(
   knownFrontLeftArrivalMs?: number,
 ): SubTimingAnalysisResult {
   const sr = stimulus.sampleRate;
-  const noiseRms = computeRmsSlice(recorded, 0, preRollSamples);
+  const noiseSeg = recorded.subarray(0, Math.max(0, Math.min(recorded.length, preRollSamples)));
   const maxPropSamples = Math.round(sr * 0.28);
 
-  // 1. Check Front Left high-frequency timing anchor in [preRoll, preRoll + subStart]
   const anchorOrigin = preRollSamples + stimulus.anchorStartSample;
-  const anchorEnd = Math.min(recorded.length, preRollSamples + stimulus.subStartSample - Math.round(sr * 0.01));
+  const anchorEnd = Math.min(
+    recorded.length,
+    preRollSamples + stimulus.subStartSample - Math.round(sr * 0.01),
+  );
   const anchorSeg = recorded.subarray(anchorOrigin, Math.max(anchorOrigin, anchorEnd));
 
   const anchorEst = estimateArrivalLagSamples(
     anchorSeg,
     stimulus.anchorChirp,
-    noiseRms,
+    noiseSeg,
     sr,
     1600,
     10000,
@@ -356,19 +402,18 @@ export function analyzeSubwooferRecording(
     0.45,
   );
 
-  // 2. Detect 50-80 Hz subwoofer burst using pure matched filter (phatWeight = 0.15 preserves clean LF group envelope)
   const subOrigin = preRollSamples + stimulus.subStartSample;
   const subSeg = recorded.subarray(subOrigin);
 
   const subEst = estimateArrivalLagSamples(
     subSeg,
     stimulus.subBurst,
-    noiseRms,
+    noiseSeg,
     sr,
     40,
     105,
     maxPropSamples,
-    0.15,
+    0.0,
   );
 
   if (!subEst.ok) {
@@ -396,7 +441,10 @@ export function analyzeSubwooferRecording(
     };
   }
 
-  const compensatedMs = Math.max(1.0, rawSubMs - Math.min(hardwareLatencyMs, Math.max(0, rawSubMs - 1.2)));
+  const compensatedMs = Math.max(
+    1.0,
+    rawSubMs - Math.min(hardwareLatencyMs, Math.max(0, rawSubMs - 1.2)),
+  );
   return {
     ok: true,
     subArrivalMs: compensatedMs,
@@ -456,7 +504,6 @@ export function computeRelativeSpeakerDelays(
 
 /**
  * Manual tape-measure distance fallback (for Bluetooth active routes or manual verification).
- * Converts physical speaker-to-ear distances in cm into exact propagation times & head-unit delays.
  */
 export function computeDelaysFromManualDistancesCm(
   distancesCm: Partial<Record<SpeakerChannelId, number>>,
@@ -484,7 +531,8 @@ export function computeDelaysFromManualDistancesCm(
 }
 
 /**
- * Measures acoustic energy integrated across the crossover band [lowHz, highHz] for 0° or 180° subwoofer polarity.
+ * Measures acoustic energy integrated uniformly across the full crossover burst [lowHz, highHz]
+ * for 0° or 180° subwoofer polarity without truncating the 50-75 Hz start or averaging trailing post-roll silence.
  */
 export function measureCrossoverBandLevelDb(
   recorded: Float32Array,
@@ -493,10 +541,13 @@ export function measureCrossoverBandLevelDb(
   lowHz = 50,
   highHz = 110,
   splOffsetTotalDb = 120,
+  stimulusDurationSamples?: number,
 ): { ok: boolean; reason?: string; bandDb: number; snrDb: number } {
-  const noiseSeg = recorded.subarray(0, preRollSamples);
-  const activeSeg = recorded.subarray(preRollSamples);
-  if (activeSeg.length < 2048) {
+  const safePreRoll = Math.max(0, Math.min(recorded.length, preRollSamples));
+  const noiseSeg = recorded.subarray(0, safePreRoll);
+  const rawAfterPreRoll = recorded.subarray(safePreRoll);
+
+  if (rawAfterPreRoll.length < 2048) {
     return {
       ok: false,
       reason: 'Recorded polarity burst is too short.',
@@ -505,34 +556,35 @@ export function measureCrossoverBandLevelDb(
     };
   }
 
-  const fftSize = Math.min(32768, nextPowerOfTwo(activeSeg.length));
-  const { powerBins: sigBins } = computeSingleSidedPowerSpectrum(activeSeg, fftSize);
-  const df = sampleRate / fftSize;
-  const kLo = Math.max(1, Math.floor(lowHz / df));
-  const kHi = Math.min(sigBins.length - 1, Math.ceil(highHz / df));
+  // Trim active window to actual burst duration + 80 ms cabin acoustic arrival/decay margin
+  // so trailing post-roll silence is excluded and 100% of 50-110 Hz from sample 0 is preserved!
+  const expectedBurstSamples = stimulusDurationSamples ?? Math.round(sampleRate * 0.85);
+  const propagationAndRingSamples = Math.round(sampleRate * 0.08);
+  const activeLen = Math.min(
+    rawAfterPreRoll.length,
+    expectedBurstSamples + propagationAndRingSamples,
+  );
+  const activeSeg = rawAfterPreRoll.subarray(0, activeLen);
 
-  let sigBandPower = 0;
-  for (let k = kLo; k <= kHi; k++) {
-    sigBandPower += sigBins[k];
-  }
+  const sigBandPower = computeInBandMeanSquare(
+    activeSeg,
+    sampleRate,
+    lowHz,
+    highHz,
+  );
 
-  let noiseBandPower = 1e-12;
-  if (noiseSeg.length >= 1024) {
-    const nFft = nextPowerOfTwo(Math.min(8192, noiseSeg.length));
-    const { powerBins: nBins } = computeSingleSidedPowerSpectrum(noiseSeg, nFft);
-    const nDf = sampleRate / nFft;
-    const nkLo = Math.max(1, Math.floor(lowHz / nDf));
-    const nkHi = Math.min(nBins.length - 1, Math.ceil(highHz / nDf));
-    let sumN = 0;
-    for (let k = nkLo; k <= nkHi; k++) sumN += nBins[k];
-    noiseBandPower = Math.max(1e-12, sumN);
-  }
+  const noiseBandPower =
+    noiseSeg.length >= 512
+      ? Math.max(1e-12, computeInBandMeanSquare(noiseSeg, sampleRate, lowHz, highHz))
+      : 1e-12;
 
   const snrDb = 10 * Math.log10(Math.max(1e-12, sigBandPower) / noiseBandPower);
   if (snrDb < 6.0 || sigBandPower < 1e-10) {
     return {
       ok: false,
-      reason: `Crossover burst SNR too low (${snrDb.toFixed(1)} dB). Increase volume and verify sub + doors are active.`,
+      reason: `Crossover burst SNR too low (${snrDb.toFixed(
+        1,
+      )} dB). Increase volume and verify sub + doors are active.`,
       bandDb: 0,
       snrDb,
     };
