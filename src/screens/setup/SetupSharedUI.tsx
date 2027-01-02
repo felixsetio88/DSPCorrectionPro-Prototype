@@ -14,7 +14,7 @@ import {
 import { useApp } from '../../context/AppContext';
 import { FONTS } from '../../theme';
 import { EqBandSetting } from '../../types';
-import { formatBandHzWithUnit, formatCompactHz } from './types';
+import { formatBandHzWithUnit } from './types';
 
 interface SetupProgressHeaderProps {
   stepNumber: number;
@@ -235,7 +235,7 @@ export const EqBandGrid: React.FC<EqBandGridProps> = ({
 
   if (variant === 'compact_table') {
     return (
-      <View style={styles.gridWrap}>
+      <View style={styles.compactTableGrid}>
         {bands.map(b => {
           const isBoost = b.gainDb > 0.05;
           const isCut = b.gainDb < -0.05;
@@ -246,33 +246,21 @@ export const EqBandGrid: React.FC<EqBandGridProps> = ({
             : colors.text;
           const gainStr =
             b.gainDb > 0.05
-              ? `+${b.gainDb.toFixed(1)}`
+              ? `+${b.gainDb.toFixed(1)} dB`
               : Math.abs(b.gainDb) <= 0.05
-              ? '0.0'
-              : b.gainDb.toFixed(1);
+              ? '0.0 dB'
+              : `${b.gainDb.toFixed(1)} dB`;
 
           return (
-            <View
-              key={`eq-tbl-${b.freqHz}`}
-              style={[
-                styles.compactCell,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.border,
-                },
-              ]}
-            >
+            <View key={`eq-tbl-${b.freqHz}`} style={styles.compactTableCell}>
               <Text
-                style={[styles.compactFreq, { color: colors.textMuted }]}
+                style={[styles.compactTableLine, { color: colors.textSecondary }]}
                 numberOfLines={1}
               >
-                {formatCompactHz(b.freqHz)}
-              </Text>
-              <Text
-                style={[styles.compactGain, { color: gainColor }]}
-                numberOfLines={1}
-              >
-                {gainStr}
+                {formatBandHzWithUnit(b.freqHz)}:{' '}
+                <Text style={[styles.compactTableGain, { color: gainColor }]}>
+                  {gainStr}
+                </Text>
               </Text>
             </View>
           );
@@ -452,27 +440,23 @@ const styles = StyleSheet.create({
     marginTop: 2,
     fontVariant: ['tabular-nums'],
   },
-  compactCell: {
-    width: '23.2%',
-    minWidth: 70,
-    flexGrow: 1,
-    maxWidth: '24.5%',
-    borderRadius: 7,
-    borderWidth: 1,
-    paddingVertical: 6,
-    paddingHorizontal: 7,
+  compactTableGrid: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    rowGap: 5,
   },
-  compactFreq: {
+  compactTableCell: {
+    width: '50%',
+    paddingRight: 8,
+  },
+  compactTableLine: {
     fontFamily: FONTS.medium,
-    fontSize: 10.5,
+    fontSize: 12,
     fontVariant: ['tabular-nums'],
   },
-  compactGain: {
-    fontFamily: FONTS.bold,
-    fontSize: 11,
+  compactTableGain: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 12,
     fontVariant: ['tabular-nums'],
   },
 });

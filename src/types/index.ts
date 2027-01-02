@@ -1,6 +1,6 @@
 export type ThemeMode = 'dark' | 'light';
 
-export type MainTabId = 'Setup' | 'RTA' | 'SPL' | 'History';
+export type MainTabId = 'Setup' | 'RTA' | 'SPL' | 'History' | 'Settings';
 
 export type AudioInputCategory = 'internal' | 'usb' | 'wired' | 'bluetooth' | 'external';
 export type AudioOutputCategory = 'speaker' | 'wired' | 'usb' | 'bluetooth' | 'other';

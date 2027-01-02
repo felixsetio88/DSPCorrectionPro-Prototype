@@ -960,18 +960,23 @@ export const SetupScreen: React.FC = () => {
       {stepId === 'report' ? (
         <TopHeader
           title="Final Report"
-          customPillText="SAVED"
-          customPillDotColor={colors.emerald}
           rightAction={
-            <TouchableOpacity
-              onPress={resetWizardForNewTune}
-              hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
-              style={styles.newSetupAction}
+            <View
+              style={[
+                styles.savedPill,
+                {
+                  backgroundColor: colors.emeraldMuted,
+                  borderColor: colors.emerald,
+                },
+              ]}
             >
-              <Text style={[styles.newSetupText, { color: colors.primary }]}>
-                NEW SETUP
+              <View
+                style={[styles.savedDot, { backgroundColor: colors.emerald }]}
+              />
+              <Text style={[styles.savedText, { color: colors.emerald }]}>
+                SAVED
               </Text>
-            </TouchableOpacity>
+            </View>
           }
         />
       ) : (
@@ -1132,6 +1137,7 @@ export const SetupScreen: React.FC = () => {
           pdfFeedback={pdfFeedback}
           onDownloadPdf={() => handleExportPdf('save')}
           onSharePdf={() => handleExportPdf('share')}
+          onFinishNewSetup={resetWizardForNewTune}
         />
       ) : null}
     </View>
@@ -1142,15 +1148,23 @@ const styles = StyleSheet.create({
   screen: {
     flex: 1,
   },
-  newSetupAction: {
-    minHeight: 32,
-    paddingHorizontal: 6,
+  savedPill: {
+    minHeight: 28,
+    paddingHorizontal: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 6,
   },
-  newSetupText: {
+  savedDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  savedText: {
     fontFamily: FONTS.bold,
-    fontSize: 10.5,
+    fontSize: 10,
     letterSpacing: 0.8,
   },
 });

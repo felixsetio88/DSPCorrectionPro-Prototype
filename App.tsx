@@ -8,10 +8,11 @@ import {
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Circle, Path, Polyline, Rect } from 'react-native-svg';
-import { GlobalSettingsSheet } from './src/components/GlobalSettingsSheet';
+import { GearIcon } from './src/components/VectorIcons';
 import { AppProvider, useApp } from './src/context/AppContext';
 import { HistoryScreen } from './src/screens/HistoryScreen';
 import { RtaScreen } from './src/screens/RtaScreen';
+import { SettingsScreen } from './src/screens/SettingsScreen';
 import { SetupScreen } from './src/screens/SetupScreen';
 import { SplScreen } from './src/screens/SplScreen';
 import { FONTS } from './src/theme';
@@ -93,6 +94,8 @@ const TabIcon: React.FC<{
           />
         </Svg>
       );
+    case 'Settings':
+      return <GearIcon size={20} color={color} strokeWidth={sw} />;
   }
 };
 
@@ -101,6 +104,7 @@ const TAB_LABELS: Record<MainTabId, string> = {
   RTA: 'RTA',
   SPL: 'SPL',
   History: 'HISTORY',
+  Settings: 'SETTINGS',
 };
 
 const MainNavigator: React.FC = () => {
@@ -145,8 +149,8 @@ const MainNavigator: React.FC = () => {
             },
             tabBarLabelStyle: {
               fontFamily: FONTS.semiBold,
-              fontSize: 10,
-              letterSpacing: 0.9,
+              fontSize: 9.5,
+              letterSpacing: 0.6,
             },
             tabBarIcon: ({ color, focused }) => (
               <TabIcon
@@ -161,9 +165,9 @@ const MainNavigator: React.FC = () => {
           <Tab.Screen name="RTA" component={RtaScreen} />
           <Tab.Screen name="SPL" component={SplScreen} />
           <Tab.Screen name="History" component={HistoryScreen} />
+          <Tab.Screen name="Settings" component={SettingsScreen} />
         </Tab.Navigator>
       </NavigationContainer>
-      <GlobalSettingsSheet />
     </SafeAreaView>
   );
 };

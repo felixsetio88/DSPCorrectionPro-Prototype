@@ -490,6 +490,7 @@ export const HistoryScreen: React.FC = () => {
       {/* Complete DSP Report Detail Sheet */}
       <SlideUpSheet
         visible={Boolean(selectedReport)}
+        fullHeight
         title={selectedReport?.name ?? 'Tuning Report'}
         subtitle={
           selectedReport

@@ -6,6 +6,7 @@ import {
   StyleSheet,
   Text,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useApp } from '../context/AppContext';
@@ -18,6 +19,7 @@ interface SlideUpSheetProps {
   subtitle?: string;
   onClose: () => void;
   scrollEnabled?: boolean;
+  fullHeight?: boolean;
   footer?: React.ReactNode;
   children: React.ReactNode;
 }
@@ -28,10 +30,16 @@ export const SlideUpSheet: React.FC<SlideUpSheetProps> = ({
   subtitle,
   onClose,
   scrollEnabled = true,
+  fullHeight = false,
   footer,
   children,
 }) => {
   const { colors } = useApp();
+  const { height: windowHeight } = useWindowDimensions();
+
+  const sheetHeightStyle = fullHeight
+    ? { height: Math.round(windowHeight * 0.9) }
+    : { maxHeight: Math.round(windowHeight * 0.86) };
 
   return (
     <Modal
@@ -45,6 +53,7 @@ export const SlideUpSheet: React.FC<SlideUpSheetProps> = ({
         <View
           style={[
             styles.sheet,
+            sheetHeightStyle,
             {
               backgroundColor: colors.surface,
               borderColor: colors.borderStrong,
@@ -88,10 +97,11 @@ export const SlideUpSheet: React.FC<SlideUpSheetProps> = ({
           </View>
 
           <ScrollView
-            style={styles.body}
+            style={fullHeight ? styles.bodyFill : styles.bodyShrink}
             contentContainerStyle={styles.bodyContent}
-            showsVerticalScrollIndicator={false}
+            showsVerticalScrollIndicator={fullHeight}
             scrollEnabled={scrollEnabled}
+            nestedScrollEnabled
             keyboardShouldPersistTaps="handled"
           >
             {children}
@@ -114,7 +124,6 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(0, 0, 0, 0.65)',
   },
   sheet: {
-    maxHeight: '86%',
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     borderTopWidth: 1,
@@ -159,11 +168,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  body: {
+  bodyFill: {
+    flex: 1,
+  },
+  bodyShrink: {
+    flexShrink: 1,
     flexGrow: 0,
   },
   bodyContent: {
-    paddingBottom: 10,
+    paddingBottom: 24,
   },
   footerWrap: {
     paddingTop: 10,

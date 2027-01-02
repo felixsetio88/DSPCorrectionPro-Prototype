@@ -4,19 +4,20 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  TouchableOpacity,
   View,
 } from 'react-native';
 import { FrequencyResponseChart } from '../../components/FrequencyResponseChart';
-import { DownloadIcon, ShareIcon } from '../../components/VectorIcons';
+import {
+  CheckIcon,
+  DownloadIcon,
+  ShareIcon,
+} from '../../components/VectorIcons';
 import { useApp } from '../../context/AppContext';
 import { formatDistanceFromCm } from '../../services/storage';
 import { FONTS } from '../../theme';
 import { SpeakerChannelId, TuningReport } from '../../types';
-import {
-  EqBandGrid,
-  HairlineDivider,
-  SetupStickyFooter,
-} from './SetupSharedUI';
+import { EqBandGrid, HairlineDivider } from './SetupSharedUI';
 
 interface Step8FinalReportProps {
   report: TuningReport;
@@ -26,6 +27,7 @@ interface Step8FinalReportProps {
   pdfFeedback: string | null;
   onDownloadPdf: () => void;
   onSharePdf: () => void;
+  onFinishNewSetup: () => void;
 }
 
 export const Step8FinalReport: React.FC<Step8FinalReportProps> = ({
@@ -36,6 +38,7 @@ export const Step8FinalReport: React.FC<Step8FinalReportProps> = ({
   pdfFeedback,
   onDownloadPdf,
   onSharePdf,
+  onFinishNewSetup,
 }) => {
   const { colors, preferences } = useApp();
   const unit = preferences.distanceUnit;
@@ -195,10 +198,7 @@ export const Step8FinalReport: React.FC<Step8FinalReportProps> = ({
             return (
               <View
                 key={`rep-ta-${ch}`}
-                style={[
-                  styles.taRowCell,
-                  isSub && styles.taRowCellWide,
-                ]}
+                style={[styles.taRowCell, isSub && styles.taRowCellWide]}
               >
                 <Text
                   style={[
@@ -222,7 +222,7 @@ export const Step8FinalReport: React.FC<Step8FinalReportProps> = ({
 
         <HairlineDivider spacing={12} />
 
-        {/* Full Structured Multi-Column Head Unit EQ Table */}
+        {/* Head Unit EQ Table — matching Time Alignment 2-column layout */}
         <Text
           style={[
             styles.microHeader,
@@ -232,10 +232,7 @@ export const Step8FinalReport: React.FC<Step8FinalReportProps> = ({
           HEAD UNIT EQ TABLE ({report.finalEqBands.length}-BAND)
         </Text>
 
-        <EqBandGrid
-          bands={report.finalEqBands}
-          variant="compact_table"
-        />
+        <EqBandGrid bands={report.finalEqBands} variant="compact_table" />
 
         {pdfFeedback ? (
           <View
@@ -254,15 +251,63 @@ export const Step8FinalReport: React.FC<Step8FinalReportProps> = ({
         ) : null}
       </ScrollView>
 
-      <SetupStickyFooter
-        onBack={onDownloadPdf}
-        backLabel="Download PDF"
-        backIcon={<DownloadIcon size={15} color={colors.text} />}
-        onPrimary={onSharePdf}
-        primaryLabel="Share PDF"
-        primaryIcon="custom"
-        customPrimaryIcon={<ShareIcon size={15} color={colors.onPrimary} />}
-      />
+      {/* Sticky Footer: Download / Share PDF + Finish & New Measurement */}
+      <View
+        style={[
+          styles.footerWrap,
+          {
+            backgroundColor: colors.bg,
+            borderTopColor: colors.border,
+          },
+        ]}
+      >
+        <View style={styles.pdfRow}>
+          <TouchableOpacity
+            onPress={onDownloadPdf}
+            activeOpacity={0.8}
+            style={[
+              styles.secondaryBtn,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.borderStrong,
+              },
+            ]}
+          >
+            <DownloadIcon size={15} color={colors.text} />
+            <Text style={[styles.secondaryBtnText, { color: colors.text }]}>
+              Download PDF
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={onSharePdf}
+            activeOpacity={0.8}
+            style={[
+              styles.secondaryBtn,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.borderStrong,
+              },
+            ]}
+          >
+            <ShareIcon size={15} color={colors.text} />
+            <Text style={[styles.secondaryBtnText, { color: colors.text }]}>
+              Share PDF
+            </Text>
+          </TouchableOpacity>
+        </View>
+
+        <TouchableOpacity
+          onPress={onFinishNewSetup}
+          activeOpacity={0.85}
+          style={[styles.finishBtn, { backgroundColor: colors.primary }]}
+        >
+          <CheckIcon size={15} color={colors.onPrimary} />
+          <Text style={[styles.finishBtnText, { color: colors.onPrimary }]}>
+            Finish & New Measurement
+          </Text>
+        </TouchableOpacity>
+      </View>
     </View>
   );
 };
@@ -344,5 +389,44 @@ const styles = StyleSheet.create({
   pdfToastText: {
     fontFamily: FONTS.medium,
     fontSize: 11.5,
+  },
+  footerWrap: {
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 10,
+  },
+  pdfRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  secondaryBtn: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: 22,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingHorizontal: 12,
+  },
+  secondaryBtnText: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 13,
+  },
+  finishBtn: {
+    minHeight: 48,
+    borderRadius: 24,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+  },
+  finishBtnText: {
+    fontFamily: FONTS.bold,
+    fontSize: 13.5,
   },
 });
