@@ -1,102 +1,96 @@
 import React from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import Svg, { Circle, Path } from 'react-native-svg';
 import { useApp } from '../context/AppContext';
 import { FONTS } from '../theme';
+import { GearIcon } from './VectorIcons';
 
 interface TopHeaderProps {
   title: string;
   subtitle?: string;
   rightAction?: React.ReactNode;
+  customPillText?: string;
+  customPillDotColor?: string;
+}
+
+function compactMicDisplayName(rawName: string | undefined): string {
+  if (!rawName) return 'No Mic';
+  const umikMatch = rawName.match(/UMIK-\d+/i);
+  if (umikMatch) return umikMatch[0].toUpperCase();
+  const stripped = rawName.replace(/\s*\([^)]*\)\s*/g, '').trim();
+  if (stripped.length <= 14) return stripped || rawName;
+  return `${stripped.slice(0, 12).trim()}…`;
 }
 
 export const TopHeader: React.FC<TopHeaderProps> = ({
   title,
-  subtitle,
   rightAction,
+  customPillText,
+  customPillDotColor,
 }) => {
-  const { colors, themeMode, toggleTheme, routeInfo, activeMicCalibration } =
+  const { colors, routeInfo, activeMicCalibration, openGlobalSettings } =
     useApp();
 
-  const micLabel = routeInfo?.selectedInputName ?? 'No Mic';
-  const hasCal = Boolean(
-    activeMicCalibration &&
-      (activeMicCalibration.points.length > 0 ||
-        activeMicCalibration.splOffsetDb !== 0),
+  const shortMic = compactMicDisplayName(routeInfo?.selectedInputName);
+  const hasCalFile = Boolean(
+    activeMicCalibration?.calFileName &&
+      activeMicCalibration.points.length > 0,
+  );
+  const isCalibrated = Boolean(
+    hasCalFile || (activeMicCalibration?.splOffsetDb ?? 0) !== 0,
   );
 
-  return (
-    <View style={[styles.container, { borderBottomColor: colors.border }]}>
-      <View style={styles.leftCol}>
-        <Text style={[styles.title, { color: colors.text }]} numberOfLines={1}>
-          {title}
-        </Text>
-        <View style={styles.metaRow}>
-          <View
-            style={[
-              styles.micBadge,
-              {
-                backgroundColor: colors.surfaceMuted,
-                borderColor: colors.border,
-              },
-            ]}
-          >
-            <View
-              style={[
-                styles.dot,
-                { backgroundColor: hasCal ? colors.primary : colors.accentBlue },
-              ]}
-            />
-            <Text
-              style={[styles.micText, { color: colors.textSecondary }]}
-              numberOfLines={1}
-            >
-              {micLabel}
-              {activeMicCalibration?.calFileName ? ' • CAL' : ''}
-            </Text>
-          </View>
-          {subtitle ? (
-            <Text style={[styles.subText, { color: colors.textMuted }]}>
-              {subtitle}
-            </Text>
-          ) : null}
-        </View>
-      </View>
+  const pillLabel = customPillText
+    ? customPillText
+    : `${shortMic}${hasCalFile ? ' · CAL' : ''}`;
 
-      <View style={styles.rightRow}>
+  const dotColor =
+    customPillDotColor ?? (isCalibrated ? colors.emerald : colors.accentBlue);
+
+  return (
+    <View style={[styles.container, { backgroundColor: colors.bg }]}>
+      <Text style={[styles.title, { color: colors.text }]} numberOfLines={1}>
+        {title}
+      </Text>
+
+      <View style={styles.rightCluster}>
         {rightAction}
+
         <TouchableOpacity
-          onPress={toggleTheme}
-          accessibilityLabel="Toggle dark or light theme"
+          onPress={openGlobalSettings}
+          activeOpacity={0.78}
+          hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+          accessibilityLabel="Active microphone and calibration status"
           style={[
-            styles.themeBtn,
+            styles.statusPill,
             {
               backgroundColor: colors.surface,
-              borderColor: colors.border,
+              borderColor: colors.borderStrong,
             },
           ]}
         >
-          {themeMode === 'dark' ? (
-            <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-              <Circle cx="12" cy="12" r="5" stroke={colors.warning} strokeWidth="2" />
-              <Path
-                d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
-                stroke={colors.warning}
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-            </Svg>
-          ) : (
-            <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-              <Path
-                d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"
-                stroke={colors.text}
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </Svg>
-          )}
+          <View style={[styles.dot, { backgroundColor: dotColor }]} />
+          <Text
+            style={[styles.pillText, { color: colors.text }]}
+            numberOfLines={1}
+          >
+            {pillLabel}
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          onPress={openGlobalSettings}
+          activeOpacity={0.78}
+          hitSlop={{ top: 8, bottom: 8, left: 4, right: 8 }}
+          accessibilityLabel="Open global settings"
+          style={[
+            styles.gearBtn,
+            {
+              backgroundColor: colors.surface,
+              borderColor: colors.borderStrong,
+            },
+          ]}
+        >
+          <GearIcon size={16} color={colors.textMuted} />
         </TouchableOpacity>
       </View>
     </View>
@@ -105,60 +99,51 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
 
 const styles = StyleSheet.create({
   container: {
+    minHeight: 52,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-  },
-  leftCol: {
-    flex: 1,
-    marginRight: 10,
-  },
-  title: {
-    fontFamily: FONTS.bold,
-    fontSize: 18,
-    letterSpacing: -0.2,
-  },
-  metaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 2,
+    paddingTop: 6,
+    paddingBottom: 6,
     gap: 8,
   },
-  micBadge: {
+  title: {
+    flexShrink: 1,
+    fontFamily: FONTS.semiBold,
+    fontSize: 18,
+    letterSpacing: -0.3,
+  },
+  rightCluster: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 10,
+    gap: 8,
+  },
+  statusPill: {
+    minHeight: 32,
+    maxWidth: 168,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 16,
     borderWidth: 1,
-    maxWidth: 220,
+    flexDirection: 'row',
+    alignItems: 'center',
   },
   dot: {
     width: 6,
     height: 6,
     borderRadius: 3,
-    marginRight: 5,
+    marginRight: 6,
   },
-  micText: {
-    fontFamily: FONTS.medium,
-    fontSize: 11,
+  pillText: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 10.5,
+    letterSpacing: 0.4,
   },
-  subText: {
-    fontFamily: FONTS.regular,
-    fontSize: 11,
-  },
-  rightRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  themeBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 12,
+  gearBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',

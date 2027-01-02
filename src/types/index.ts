@@ -189,3 +189,15 @@ export interface SplSettings {
   response: SplResponseMode;
   peakHoldEnabled: boolean;
 }
+
+export type DriverSide = 'LHD' | 'RHD';
+export type DistanceUnit = 'cm' | 'in';
+export type TemperatureUnit = 'C' | 'F';
+
+export interface GlobalPreferences {
+  driverSide: DriverSide;
+  distanceUnit: DistanceUnit;
+  temperatureUnit: TemperatureUnit;
+  ambientTempC: number;
+}
+

@@ -11,13 +11,16 @@ import { DSPAudioEngine } from '../native/DSPAudioEngine';
 import { parseCalibrationFile } from '../dsp/calibration';
 import { DEFAULT_CUSTOM_TARGET_POINTS } from '../dsp/targetCurves';
 import {
+  DEFAULT_GLOBAL_PREFERENCES,
   deleteHistoryItem,
   loadCustomTargetPoints,
+  loadGlobalPreferences,
   loadHistoryItems,
   loadMicCalibrations,
   loadThemePreference,
   renameHistoryItem,
   saveCustomTargetPoints,
+  saveGlobalPreferences,
   saveMicCalibrationProfile,
   saveThemePreference,
   upsertHistoryItem,
@@ -26,6 +29,7 @@ import { getThemeColors, ThemeColors } from '../theme';
 import {
   AudioRouteInfo,
   CustomTargetPoint,
+  GlobalPreferences,
   HistoryItem,
   MicCalibrationProfile,
   ThemeMode,
@@ -35,6 +39,14 @@ interface AppContextValue {
   themeMode: ThemeMode;
   colors: ThemeColors;
   toggleTheme: () => void;
+  setThemeMode: (mode: ThemeMode) => void;
+
+  preferences: GlobalPreferences;
+  updatePreferences: (patch: Partial<GlobalPreferences>) => Promise<void>;
+
+  globalSettingsOpen: boolean;
+  openGlobalSettings: () => void;
+  closeGlobalSettings: () => void;
 
   micPermissionGranted: boolean | null;
   requestMicPermission: () => Promise<boolean>;
@@ -78,7 +90,12 @@ export function getStableMicKey(route: AudioRouteInfo | null): {
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
-  const [themeMode, setThemeMode] = useState<ThemeMode>('dark');
+  const [themeMode, setThemeModeState] = useState<ThemeMode>('dark');
+  const [preferences, setPreferences] = useState<GlobalPreferences>(
+    DEFAULT_GLOBAL_PREFERENCES,
+  );
+  const [globalSettingsOpen, setGlobalSettingsOpen] = useState(false);
+
   const [micPermissionGranted, setMicPermissionGranted] = useState<boolean | null>(
     null,
   );
@@ -96,6 +113,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   routeInfoRef.current = routeInfo;
   const micCalibrationsRef = useRef<Record<string, MicCalibrationProfile>>({});
   micCalibrationsRef.current = micCalibrations;
+  const preferencesRef = useRef<GlobalPreferences>(DEFAULT_GLOBAL_PREFERENCES);
+  preferencesRef.current = preferences;
 
   const refreshAudioRoutes = useCallback(async () => {
     if (!DSPAudioEngine.isAvailable()) {
@@ -135,15 +154,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   useEffect(() => {
     let mounted = true;
     (async () => {
-      const [savedTheme, savedCals, savedHistory, savedCustom] =
+      const [savedTheme, savedPrefs, savedCals, savedHistory, savedCustom] =
         await Promise.all([
           loadThemePreference(),
+          loadGlobalPreferences(),
           loadMicCalibrations(),
           loadHistoryItems(),
           loadCustomTargetPoints(),
         ]);
       if (!mounted) return;
-      setThemeMode(savedTheme);
+      setThemeModeState(savedTheme);
+      preferencesRef.current = savedPrefs;
+      setPreferences(savedPrefs);
       micCalibrationsRef.current = savedCals;
       setMicCalibrations(savedCals);
       setHistoryItems(savedHistory);
@@ -165,13 +187,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     };
   }, [refreshAudioRoutes]);
 
+  const setThemeMode = useCallback((mode: ThemeMode) => {
+    setThemeModeState(mode);
+    saveThemePreference(mode);
+  }, []);
+
   const toggleTheme = useCallback(() => {
-    setThemeMode(prev => {
+    setThemeModeState(prev => {
       const next: ThemeMode = prev === 'dark' ? 'light' : 'dark';
       saveThemePreference(next);
       return next;
     });
   }, []);
+
+  const updatePreferences = useCallback(
+    async (patch: Partial<GlobalPreferences>) => {
+      const next: GlobalPreferences = {
+        ...preferencesRef.current,
+        ...patch,
+      };
+      preferencesRef.current = next;
+      setPreferences(next);
+      await saveGlobalPreferences(next);
+    },
+    [],
+  );
+
+  const openGlobalSettings = useCallback(() => setGlobalSettingsOpen(true), []);
+  const closeGlobalSettings = useCallback(() => setGlobalSettingsOpen(false), []);
 
   const selectMicrophone = useCallback(async (deviceId: string | null) => {
     try {
@@ -202,13 +245,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       const { micId, micName } = getStableMicKey(routeInfoRef.current);
       const prev = micCalibrationsRef.current[micId];
 
+      // Preserve any existing manual splOffsetDb set by the user unless none was set
+      const hasExistingManualOffset =
+        prev !== undefined &&
+        prev.splOffsetDb !== 0 &&
+        prev.splOffsetDb !== prev.fileSensitivityDb;
+
+      const resolvedSplOffsetDb = hasExistingManualOffset
+        ? prev.splOffsetDb
+        : parsed.fileSensitivityDb !== null
+        ? parsed.fileSensitivityDb
+        : prev?.splOffsetDb ?? 0;
+
       const profile: MicCalibrationProfile = {
         micId,
         micName,
-        splOffsetDb:
-          parsed.fileSensitivityDb !== null
-            ? parsed.fileSensitivityDb
-            : prev?.splOffsetDb ?? 0,
+        splOffsetDb: resolvedSplOffsetDb,
         fileSensitivityDb: parsed.fileSensitivityDb,
         calFileName: picked.fileName ?? 'calibration.cal',
         points: parsed.points,
@@ -313,6 +365,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       themeMode,
       colors,
       toggleTheme,
+      setThemeMode,
+      preferences,
+      updatePreferences,
+      globalSettingsOpen,
+      openGlobalSettings,
+      closeGlobalSettings,
       micPermissionGranted,
       requestMicPermission,
       routeInfo,
@@ -335,6 +393,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       themeMode,
       colors,
       toggleTheme,
+      setThemeMode,
+      preferences,
+      updatePreferences,
+      globalSettingsOpen,
+      openGlobalSettings,
+      closeGlobalSettings,
       micPermissionGranted,
       requestMicPermission,
       routeInfo,

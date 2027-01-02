@@ -7,144 +7,191 @@ import { CrossoverRecommendation } from '../types';
 
 interface CrossoverDiagramProps {
   crossover: CrossoverRecommendation;
+  compact?: boolean;
 }
 
 export const CrossoverDiagram: React.FC<CrossoverDiagramProps> = ({
   crossover,
+  compact = false,
 }) => {
   const { colors } = useApp();
+  const xoHz = crossover.frontRearHpfHz;
 
   return (
-    <View
-      style={[
-        styles.card,
-        { backgroundColor: colors.surface, borderColor: colors.border },
-      ]}
-    >
-      <View style={styles.pillRow}>
-        <View
-          style={[
-            styles.pill,
-            { backgroundColor: colors.surfaceMuted, borderColor: colors.accentBlue },
-          ]}
-        >
-          <Text style={[styles.pillLabel, { color: colors.textSecondary }]}>
-            Doors HPF
+    <View>
+      {!compact ? (
+        <View style={styles.headerRow}>
+          <Text style={[styles.microTitle, { color: colors.textMuted }]}>
+            RECOMMENDED CROSSOVER
           </Text>
-          <Text style={[styles.pillVal, { color: colors.accentBlue }]}>
-            {crossover.frontRearHpfHz} Hz • {crossover.frontRearSlopeDbOct} dB/oct
+          <Text style={[styles.slopeSummary, { color: colors.text }]}>
+            {xoHz} Hz · {crossover.frontRearSlopeDbOct} dB/oct
           </Text>
         </View>
+      ) : null}
 
-        {crossover.hasSubwoofer && crossover.subLpfHz ? (
-          <View
-            style={[
-              styles.pill,
-              { backgroundColor: colors.surfaceMuted, borderColor: colors.primary },
-            ]}
+      <View
+        style={[
+          styles.chartCard,
+          {
+            backgroundColor: colors.surface,
+            borderColor: colors.border,
+          },
+        ]}
+      >
+        <Svg width="100%" height={106} viewBox="0 0 320 106">
+          {/* Baseline grid */}
+          <Line
+            x1={20}
+            y1={82}
+            x2={300}
+            y2={82}
+            stroke={colors.chartGrid}
+            strokeWidth={1}
+          />
+
+          {/* Vertical dashed crossover frequency marker */}
+          <Line
+            x1={146}
+            y1={14}
+            x2={146}
+            y2={84}
+            stroke={colors.primary}
+            strokeWidth={1.2}
+            strokeDasharray="3,3"
+          />
+          <SvgText
+            x={146}
+            y={98}
+            fontSize={9.5}
+            fontFamily={FONTS.semiBold}
+            fill={colors.primary}
+            textAnchor="middle"
           >
-            <Text style={[styles.pillLabel, { color: colors.textSecondary }]}>
-              Sub LPF
-            </Text>
-            <Text style={[styles.pillVal, { color: colors.primary }]}>
-              {crossover.subLpfHz} Hz • {crossover.subSlopeDbOct} dB/oct
-            </Text>
-          </View>
-        ) : null}
+            {xoHz} Hz
+          </SvgText>
+
+          {/* Subwoofer LPF curve (Emerald) */}
+          {crossover.hasSubwoofer && crossover.subLpfHz ? (
+            <>
+              <SvgText
+                x={24}
+                y={22}
+                fontSize={9}
+                fontFamily={FONTS.bold}
+                fill={colors.emerald}
+              >
+                SUB LPF {crossover.subLpfHz} Hz
+              </SvgText>
+              <Path
+                d="M 22 30 L 114 30 Q 144 31 174 80"
+                stroke={colors.emerald}
+                strokeWidth={2.3}
+                fill="none"
+                strokeLinecap="round"
+              />
+            </>
+          ) : null}
+
+          {/* Door Speakers HPF curve (Cool Blue) */}
+          <SvgText
+            x={296}
+            y={22}
+            fontSize={9}
+            fontFamily={FONTS.bold}
+            fill={colors.accentBlue}
+            textAnchor="end"
+          >
+            DOORS HPF {xoHz} Hz
+          </SvgText>
+          <Path
+            d="M 118 80 Q 148 31 178 30 L 298 30"
+            stroke={colors.accentBlue}
+            strokeWidth={2.3}
+            fill="none"
+            strokeLinecap="round"
+          />
+        </Svg>
       </View>
 
-      <Svg width="100%" height={86} viewBox="0 0 300 86">
-        {/* 0 dB reference line */}
-        <Line
-          x1={16}
-          y1={24}
-          x2={284}
-          y2={24}
-          stroke={colors.chartGrid}
-          strokeWidth={1}
-          strokeDasharray="3,3"
-        />
-        {/* Crossover frequency marker */}
-        <Line
-          x1={122}
-          y1={10}
-          x2={122}
-          y2={70}
-          stroke={colors.warning}
-          strokeWidth={1.2}
-          strokeDasharray="3,3"
-        />
-        <SvgText
-          x={122}
-          y={81}
-          fontSize={9.5}
-          fontWeight="bold"
-          fill={colors.warning}
-          textAnchor="middle"
-        >
-          {crossover.frontRearHpfHz} Hz XO
-        </SvgText>
+      {!compact ? (
+        <View style={styles.readoutGrid}>
+          <View style={styles.readoutCol}>
+            <Text
+              style={[
+                styles.readoutLabel,
+                {
+                  color: crossover.hasSubwoofer
+                    ? colors.emerald
+                    : colors.textMuted,
+                },
+              ]}
+            >
+              SUBWOOFER LPF
+            </Text>
+            <Text style={[styles.readoutValue, { color: colors.text }]}>
+              {crossover.hasSubwoofer && crossover.subLpfHz
+                ? `${crossover.subLpfHz} Hz`
+                : 'Off'}
+            </Text>
+          </View>
 
-        {/* Sub LPF curve */}
-        {crossover.hasSubwoofer ? (
-          <Path
-            d="M 16 24 L 96 24 Q 122 25 148 70"
-            stroke={colors.primary}
-            strokeWidth={2.4}
-            fill="none"
-          />
-        ) : null}
-
-        {/* Door Speakers HPF curve */}
-        <Path
-          d="M 96 70 Q 122 25 148 24 L 284 24"
-          stroke={colors.accentBlue}
-          strokeWidth={2.4}
-          fill="none"
-        />
-
-        <SvgText x={22} y={78} fontSize={8.5} fill={colors.textMuted}>
-          20 Hz
-        </SvgText>
-        <SvgText
-          x={280}
-          y={78}
-          fontSize={8.5}
-          fill={colors.textMuted}
-          textAnchor="end"
-        >
-          20 kHz
-        </SvgText>
-      </Svg>
+          <View style={styles.readoutCol}>
+            <Text
+              style={[styles.readoutLabel, { color: colors.accentBlue }]}
+            >
+              DOOR SPEAKERS HPF
+            </Text>
+            <Text style={[styles.readoutValue, { color: colors.text }]}>
+              {xoHz} Hz
+            </Text>
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 };
 
 const styles = StyleSheet.create({
-  card: {
-    borderRadius: 16,
-    borderWidth: 1,
-    padding: 12,
-  },
-  pillRow: {
+  headerRow: {
     flexDirection: 'row',
-    gap: 10,
-    marginBottom: 8,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
   },
-  pill: {
-    flex: 1,
+  microTitle: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 10,
+    letterSpacing: 1.0,
+  },
+  slopeSummary: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 11.5,
+    fontVariant: ['tabular-nums'],
+  },
+  chartCard: {
     borderRadius: 12,
     borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    paddingVertical: 4,
+    overflow: 'hidden',
   },
-  pillLabel: {
-    fontFamily: FONTS.medium,
-    fontSize: 10.5,
+  readoutGrid: {
+    flexDirection: 'row',
+    marginTop: 14,
+    gap: 16,
   },
-  pillVal: {
+  readoutCol: {
+    flex: 1,
+  },
+  readoutLabel: {
     fontFamily: FONTS.bold,
-    fontSize: 13,
-    marginTop: 1,
+    fontSize: 10,
+    letterSpacing: 0.9,
+  },
+  readoutValue: {
+    fontFamily: FONTS.bold,
+    fontSize: 20,
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
   },
 });

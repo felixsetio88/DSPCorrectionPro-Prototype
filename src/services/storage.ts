@@ -1,6 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   CustomTargetPoint,
+  DistanceUnit,
+  GlobalPreferences,
   HistoryItem,
   MicCalibrationProfile,
   ThemeMode,
@@ -12,6 +14,14 @@ const KEYS = {
   MIC_CALIBRATIONS: '@dsppro/mic_calibrations_v1',
   HISTORY: '@dsppro/history_v1',
   CUSTOM_TARGET: '@dsppro/custom_target_v1',
+  PREFERENCES: '@dsppro/preferences_v1',
+};
+
+export const DEFAULT_GLOBAL_PREFERENCES: GlobalPreferences = {
+  driverSide: 'LHD',
+  distanceUnit: 'cm',
+  temperatureUnit: 'C',
+  ambientTempC: 20,
 };
 
 // Serialize read-modify-write storage mutations so rapid UI steppers or concurrent saves never race
@@ -36,6 +46,60 @@ export async function saveThemePreference(mode: ThemeMode): Promise<void> {
   return enqueueStorageMutation(async () => {
     await AsyncStorage.setItem(KEYS.THEME, mode);
   });
+}
+
+export async function loadGlobalPreferences(): Promise<GlobalPreferences> {
+  try {
+    const raw = await AsyncStorage.getItem(KEYS.PREFERENCES);
+    if (!raw) return DEFAULT_GLOBAL_PREFERENCES;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return DEFAULT_GLOBAL_PREFERENCES;
+    return {
+      driverSide: parsed.driverSide === 'RHD' ? 'RHD' : 'LHD',
+      distanceUnit: parsed.distanceUnit === 'in' ? 'in' : 'cm',
+      temperatureUnit: parsed.temperatureUnit === 'F' ? 'F' : 'C',
+      ambientTempC:
+        typeof parsed.ambientTempC === 'number' &&
+        Number.isFinite(parsed.ambientTempC)
+          ? Math.max(-20, Math.min(60, parsed.ambientTempC))
+          : 20,
+    };
+  } catch {
+    return DEFAULT_GLOBAL_PREFERENCES;
+  }
+}
+
+export async function saveGlobalPreferences(
+  prefs: GlobalPreferences,
+): Promise<void> {
+  return enqueueStorageMutation(async () => {
+    await AsyncStorage.setItem(KEYS.PREFERENCES, JSON.stringify(prefs));
+  });
+}
+
+export function formatDistanceFromCm(
+  cm: number,
+  unit: DistanceUnit,
+  decimals = 1,
+): string {
+  const val = unit === 'in' ? cm / 2.54 : cm;
+  return `${val.toFixed(decimals)} ${unit}`;
+}
+
+export function cmToUnitValue(cm: number, unit: DistanceUnit): number {
+  return unit === 'in' ? cm / 2.54 : cm;
+}
+
+export function unitValueToCm(val: number, unit: DistanceUnit): number {
+  return unit === 'in' ? val * 2.54 : val;
+}
+
+export function celsiusToFahrenheit(c: number): number {
+  return (c * 9) / 5 + 32;
+}
+
+export function fahrenheitToCelsius(f: number): number {
+  return ((f - 32) * 5) / 9;
 }
 
 export async function loadMicCalibrations(): Promise<

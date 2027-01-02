@@ -1,5 +1,5 @@
 import React from 'react';
-import { StatusBar } from 'react-native';
+import { StatusBar, StyleSheet } from 'react-native';
 import {
   DarkTheme,
   DefaultTheme,
@@ -7,7 +7,8 @@ import {
 } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import Svg, { Circle, Path, Rect } from 'react-native-svg';
+import Svg, { Circle, Path, Polyline, Rect } from 'react-native-svg';
+import { GlobalSettingsSheet } from './src/components/GlobalSettingsSheet';
 import { AppProvider, useApp } from './src/context/AppContext';
 import { HistoryScreen } from './src/screens/HistoryScreen';
 import { RtaScreen } from './src/screens/RtaScreen';
@@ -18,60 +19,88 @@ import { MainTabId } from './src/types';
 
 const Tab = createBottomTabNavigator<Record<MainTabId, undefined>>();
 
-const TabIcon: React.FC<{ route: MainTabId; color: string }> = ({
-  route,
-  color,
-}) => {
+const TabIcon: React.FC<{
+  route: MainTabId;
+  color: string;
+  focused: boolean;
+}> = ({ route, color, focused }) => {
+  const sw = focused ? 2.0 : 1.7;
   switch (route) {
     case 'Setup':
       return (
-        <Svg width={21} height={21} viewBox="0 0 24 24" fill="none">
+        <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
           <Path
-            d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"
+            d="M4 18h4M12 18h8M4 12h10M18 12h2M4 6h6M14 6h6"
             stroke={color}
-            strokeWidth={2}
+            strokeWidth={sw}
             strokeLinecap="round"
           />
+          <Circle cx="10" cy="18" r="2" stroke={color} strokeWidth={sw} />
+          <Circle cx="16" cy="12" r="2" stroke={color} strokeWidth={sw} />
+          <Circle cx="12" cy="6" r="2" stroke={color} strokeWidth={sw} />
         </Svg>
       );
     case 'RTA':
       return (
-        <Svg width={21} height={21} viewBox="0 0 24 24" fill="none">
-          <Rect x={3} y={12} width={3} height={8} rx={1} fill={color} />
-          <Rect x={8.5} y={6} width={3} height={14} rx={1} fill={color} />
-          <Rect x={14} y={9} width={3} height={11} rx={1} fill={color} />
-          <Rect x={19.5} y={4} width={2.5} height={16} rx={1} fill={color} />
+        <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+          <Rect x={3.5} y={13} width={2.8} height={7} rx={1.2} fill={color} />
+          <Rect x={9} y={6} width={2.8} height={14} rx={1.2} fill={color} />
+          <Rect x={14.5} y={10} width={2.8} height={10} rx={1.2} fill={color} />
+          <Rect x={19.5} y={15} width={2.5} height={5} rx={1.2} fill={color} />
         </Svg>
       );
     case 'SPL':
       return (
-        <Svg width={21} height={21} viewBox="0 0 24 24" fill="none">
+        <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
           <Path
-            d="M12 14a3 3 0 003-3V5a3 3 0 00-6 0v6a3 3 0 003 3z"
+            d="M4.5 18.5a9 9 0 1115 0"
             stroke={color}
-            strokeWidth={2}
-          />
-          <Path
-            d="M19 11a7 7 0 01-14 0M12 18v3M8 21h8"
-            stroke={color}
-            strokeWidth={2}
+            strokeWidth={sw}
             strokeLinecap="round"
           />
+          <Path
+            d="M12 14l4.2-4.2"
+            stroke={color}
+            strokeWidth={sw}
+            strokeLinecap="round"
+          />
+          <Circle cx="12" cy="14" r="1.8" fill={color} />
         </Svg>
       );
     case 'History':
       return (
-        <Svg width={21} height={21} viewBox="0 0 24 24" fill="none">
-          <Circle cx={12} cy={12} r={9} stroke={color} strokeWidth={2} />
+        <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
           <Path
-            d="M12 7v5l3.5 2"
+            d="M3 12a9 9 0 102.64-6.36L3 8"
             stroke={color}
-            strokeWidth={2}
+            strokeWidth={sw}
             strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <Polyline
+            points="3 3 3 8 8 8"
+            stroke={color}
+            strokeWidth={sw}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <Polyline
+            points="12 7.5 12 12 15 13.8"
+            stroke={color}
+            strokeWidth={sw}
+            strokeLinecap="round"
+            strokeLinejoin="round"
           />
         </Svg>
       );
   }
+};
+
+const TAB_LABELS: Record<MainTabId, string> = {
+  Setup: 'SETUP',
+  RTA: 'RTA',
+  SPL: 'SPL',
+  History: 'HISTORY',
 };
 
 const MainNavigator: React.FC = () => {
@@ -82,7 +111,7 @@ const MainNavigator: React.FC = () => {
     colors: {
       ...(themeMode === 'dark' ? DarkTheme.colors : DefaultTheme.colors),
       background: colors.bg,
-      card: colors.surface,
+      card: colors.bg,
       border: colors.border,
       text: colors.text,
       primary: colors.primary,
@@ -92,7 +121,7 @@ const MainNavigator: React.FC = () => {
   return (
     <SafeAreaView
       style={{ flex: 1, backgroundColor: colors.bg }}
-      edges={['top', 'left', 'right']}
+      edges={['top', 'left', 'right', 'bottom']}
     >
       <StatusBar
         barStyle={themeMode === 'dark' ? 'light-content' : 'dark-content'}
@@ -102,22 +131,29 @@ const MainNavigator: React.FC = () => {
         <Tab.Navigator
           screenOptions={({ route }) => ({
             headerShown: false,
+            tabBarLabel: TAB_LABELS[route.name as MainTabId],
             tabBarActiveTintColor: colors.primary,
             tabBarInactiveTintColor: colors.textMuted,
             tabBarStyle: {
-              backgroundColor: colors.surface,
+              backgroundColor: colors.bg,
               borderTopColor: colors.border,
-              borderTopWidth: 1,
-              height: 62,
-              paddingBottom: 8,
+              borderTopWidth: StyleSheet.hairlineWidth,
+              height: 58,
+              paddingBottom: 6,
               paddingTop: 6,
+              elevation: 0,
             },
             tabBarLabelStyle: {
               fontFamily: FONTS.semiBold,
-              fontSize: 11,
+              fontSize: 10,
+              letterSpacing: 0.9,
             },
-            tabBarIcon: ({ color }) => (
-              <TabIcon route={route.name as MainTabId} color={color} />
+            tabBarIcon: ({ color, focused }) => (
+              <TabIcon
+                route={route.name as MainTabId}
+                color={color}
+                focused={focused}
+              />
             ),
           })}
         >
@@ -127,6 +163,7 @@ const MainNavigator: React.FC = () => {
           <Tab.Screen name="History" component={HistoryScreen} />
         </Tab.Navigator>
       </NavigationContainer>
+      <GlobalSettingsSheet />
     </SafeAreaView>
   );
 };

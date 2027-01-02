@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppState,
-  ScrollView,
+  LayoutChangeEvent,
   StyleSheet,
   Text,
   TextInput,
@@ -10,9 +10,20 @@ import {
 } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
 import { BluetoothNoticeBanner } from '../components/BluetoothNoticeBanner';
+import { DropdownField } from '../components/DropdownField';
 import { FrequencyResponseChart } from '../components/FrequencyResponseChart';
+import { PrecisionSlider } from '../components/PrecisionSlider';
+import { SegmentedControl } from '../components/SegmentedControl';
 import { SlideUpSheet } from '../components/SlideUpSheet';
 import { TopHeader } from '../components/TopHeader';
+import {
+  ChevronDownIcon,
+  ChevronUpIcon,
+  ResetIcon,
+  SlidersIcon,
+  SnapshotIcon,
+  SnowflakeIcon,
+} from '../components/VectorIcons';
 import { useApp } from '../context/AppContext';
 import { decodeBase64ToFloat32 } from '../dsp/fft';
 import { RtaRealtimeProcessor, RtaSpectrumFrame } from '../dsp/rtaProcessor';
@@ -34,15 +45,15 @@ import {
   WeightingMode,
 } from '../types';
 
-const RTA_OWNER = 'rta-screen';
-const SINE_PRESETS_HZ = [40, 63, 80, 125, 250, 500, 1000, 2500, 6300, 12000];
+const RTA_OWNER = 'rta';
+const UI_FRAME_THROTTLE_MS = 55; // ~18 FPS React state push while DSP runs at full audio rate
+const SINE_PRESETS_HZ = [40, 63, 125, 250, 500, 1000, 2500, 8000];
 
 export const RtaScreen: React.FC = () => {
   const {
     colors,
     micPermissionGranted,
     requestMicPermission,
-    routeInfo,
     activeMicCalibration,
     customTargetPoints,
   } = useApp();
@@ -61,12 +72,14 @@ export const RtaScreen: React.FC = () => {
   });
 
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [genExpanded, setGenExpanded] = useState(false);
+  const [isSlidingVol, setIsSlidingVol] = useState(false);
   const [isFrozen, setIsFrozen] = useState(false);
   const [snapshotBands, setSnapshotBands] = useState<FrequencyCurvePoint[]>([]);
   const [frame, setFrame] = useState<RtaSpectrumFrame | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
-  const [isUnprocessedStream, setIsUnprocessedStream] = useState<boolean>(true);
   const [sineInputText, setSineInputText] = useState('1000');
+  const [chartHeight, setChartHeight] = useState(250);
   const [resumeEpoch, setResumeEpoch] = useState(0);
 
   const processorRef = useRef(new RtaRealtimeProcessor(8192));
@@ -76,8 +89,8 @@ export const RtaScreen: React.FC = () => {
   frozenRef.current = isFrozen;
   const calRef = useRef(activeMicCalibration);
   calRef.current = activeMicCalibration;
+  const lastUiPushMsRef = useRef(0);
 
-  // Automatically recover capture when returning to foreground from background or phone call
   useEffect(() => {
     let prevAppState = AppState.currentState;
     const sub = AppState.addEventListener('change', nextState => {
@@ -88,7 +101,9 @@ export const RtaScreen: React.FC = () => {
         setResumeEpoch(n => n + 1);
       } else if (nextState === 'background') {
         setSettings(prev =>
-          prev.generatorType !== 'off' ? { ...prev, generatorType: 'off' } : prev,
+          prev.generatorType !== 'off'
+            ? { ...prev, generatorType: 'off' }
+            : prev,
         );
       }
       prevAppState = nextState;
@@ -96,11 +111,11 @@ export const RtaScreen: React.FC = () => {
     return () => sub.remove();
   }, []);
 
-  // Start / stop live microphone capture when tab is focused using owner token
+  // Start / stop live microphone capture when tab is focused using owner token ('rta')
   useEffect(() => {
     if (!isFocused) {
-      DSPAudioEngine.releaseLiveCapture(RTA_OWNER);
-      DSPAudioEngine.releaseSignalGenerator(RTA_OWNER);
+      DSPAudioEngine.stopLiveCapture(RTA_OWNER);
+      DSPAudioEngine.stopSignalGenerator(RTA_OWNER);
       setSettings(prev =>
         prev.generatorType !== 'off' ? { ...prev, generatorType: 'off' } : prev,
       );
@@ -125,12 +140,11 @@ export const RtaScreen: React.FC = () => {
 
       try {
         setCaptureError(null);
-        const startInfo = await DSPAudioEngine.acquireLiveCapture(RTA_OWNER, 2048);
+        await DSPAudioEngine.startLiveCapture(2048, RTA_OWNER);
         if (!active) {
-          DSPAudioEngine.releaseLiveCapture(RTA_OWNER);
+          DSPAudioEngine.stopLiveCapture(RTA_OWNER);
           return;
         }
-        setIsUnprocessedStream(startInfo.isUnprocessed);
 
         frameSub = DSPAudioEngine.onAudioFrame(ev => {
           if (!active || frozenRef.current) return;
@@ -138,6 +152,7 @@ export const RtaScreen: React.FC = () => {
           const s = settingsRef.current;
           const cal = calRef.current;
 
+          // Run DSP FFT & octave averaging at full native audio frame rate
           const computed = processorRef.current.pushSamplesAndCompute(
             pcm,
             ev.sampleRate,
@@ -151,8 +166,14 @@ export const RtaScreen: React.FC = () => {
               splOffsetDb: cal?.splOffsetDb ?? 0,
             },
           );
+
+          // Throttle React UI state updates to ~18 FPS (>= 55 ms)
           if (computed) {
-            setFrame(computed);
+            const nowMs = Date.now();
+            if (nowMs - lastUiPushMsRef.current >= UI_FRAME_THROTTLE_MS) {
+              lastUiPushMsRef.current = nowMs;
+              setFrame(computed);
+            }
           }
         });
 
@@ -168,7 +189,9 @@ export const RtaScreen: React.FC = () => {
         });
       } catch (err: any) {
         if (active) {
-          setCaptureError(err?.message ?? 'Failed to start real-time RTA stream.');
+          setCaptureError(
+            err?.message ?? 'Failed to start real-time RTA stream.',
+          );
         }
       }
     })();
@@ -177,27 +200,25 @@ export const RtaScreen: React.FC = () => {
       active = false;
       frameSub?.remove();
       errSub?.remove();
-      DSPAudioEngine.releaseLiveCapture(RTA_OWNER);
-      DSPAudioEngine.releaseSignalGenerator(RTA_OWNER);
+      DSPAudioEngine.stopLiveCapture(RTA_OWNER);
+      DSPAudioEngine.stopSignalGenerator(RTA_OWNER);
     };
   }, [isFocused, micPermissionGranted, requestMicPermission, resumeEpoch]);
 
-  // Manage built-in test signal generator via serialized owner-scoped bridge (eliminates rapid-tap state desync)
   const applyGenerator = useCallback(
-    async (
-      type: GeneratorSignalType,
-      freqHz: number,
-      vol: number,
-    ) => {
+    async (type: GeneratorSignalType, freqHz: number, vol: number) => {
       setSettings(prev => ({
         ...prev,
         generatorType: type,
         generatorSineHz: freqHz,
         generatorVolume: vol,
       }));
+      if (type !== 'off') {
+        setGenExpanded(true);
+      }
       try {
         if (type === 'off') {
-          await DSPAudioEngine.releaseSignalGenerator(RTA_OWNER);
+          await DSPAudioEngine.stopSignalGenerator(RTA_OWNER);
         } else {
           await DSPAudioEngine.setOwnedSignalGenerator(RTA_OWNER, {
             type,
@@ -240,122 +261,160 @@ export const RtaScreen: React.FC = () => {
     processorRef.current.resetAveraging();
   };
 
-  const formatPeakFreq = (hz: number) =>
-    hz >= 1000 ? `${(hz / 1000).toFixed(2)} kHz` : `${Math.round(hz)} Hz`;
+  const formatPeakFreq = (hz: number) => {
+    if (hz >= 1000) return `${(hz / 1000).toFixed(2)} kHz`;
+    return `${hz.toFixed(1)} Hz`;
+  };
+
+  const modeSubline = useMemo(() => {
+    const resStr =
+      settings.octaveResolution === 'raw'
+        ? 'FFT'
+        : `${settings.octaveResolution} OCT`;
+    const wtStr = `${settings.weighting}-WT`;
+    const avgStr =
+      settings.averaging === 'exponential'
+        ? 'EXP'
+        : settings.averaging === 'infinite'
+        ? 'INF'
+        : settings.averaging.toUpperCase();
+    const targetMeta = TARGET_CURVE_OPTIONS.find(
+      t => t.id === settings.targetOverlay,
+    );
+    const targetStr = targetMeta ? targetMeta.shortLabel.toUpperCase() : 'NO TARGET';
+    return `${resStr} · ${wtStr} · ${avgStr} · ${targetStr}`;
+  }, [settings]);
+
+  const targetOverlayDropdownOptions = useMemo(
+    () => [
+      { value: 'off' as const, label: 'Off (No Target Overlay)' },
+      ...TARGET_CURVE_OPTIONS.map(t => ({
+        value: t.id as TargetCurveId | 'off',
+        label: t.label,
+        subtitle: t.description,
+      })),
+    ],
+    [],
+  );
+
+  const onChartContainerLayout = (e: LayoutChangeEvent) => {
+    const h = Math.floor(e.nativeEvent.layout.height);
+    if (h >= 150 && Math.abs(h - chartHeight) > 4) {
+      setChartHeight(h);
+    }
+  };
+
+  const commitSineInput = () => {
+    const n = Number(sineInputText);
+    if (Number.isFinite(n) && n >= 20 && n <= 20000) {
+      const rounded = Math.round(n);
+      setSineInputText(String(rounded));
+      applyGenerator(
+        settings.generatorType,
+        rounded,
+        settings.generatorVolume,
+      );
+    } else {
+      setSineInputText(String(settings.generatorSineHz));
+    }
+  };
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg }]}>
-      <TopHeader
-        title="Real-Time Analyzer"
-        subtitle={
-          routeInfo
-            ? `${(routeInfo.sampleRate / 1000).toFixed(1)} kHz • ${settings.octaveResolution}`
-            : undefined
-        }
-      />
-      <BluetoothNoticeBanner />
+      <TopHeader title="Real-Time Analyzer" />
 
-      <ScrollView
-        contentContainerStyle={styles.content}
-        showsVerticalScrollIndicator={false}
+      <View style={styles.btPadding}>
+        <BluetoothNoticeBanner />
+      </View>
+
+      {captureError ? (
+        <View
+          style={[
+            styles.errorBox,
+            { backgroundColor: colors.dangerBg, borderColor: colors.danger },
+          ]}
+        >
+          <Text style={[styles.errorText, { color: colors.danger }]}>
+            {captureError}
+          </Text>
+        </View>
+      ) : null}
+
+      {/* Top Telemetry Strip */}
+      <View
+        style={[
+          styles.telemetryStrip,
+          { borderBottomColor: colors.border },
+        ]}
       >
-        {captureError ? (
-          <View
-            style={[
-              styles.errorBox,
-              { backgroundColor: colors.dangerBg, borderColor: colors.danger },
-            ]}
-          >
-            <Text style={[styles.errorText, { color: colors.danger }]}>
-              {captureError}
-            </Text>
-          </View>
-        ) : null}
-
-        {!isUnprocessedStream && !captureError ? (
-          <View
-            style={[
-              styles.noticeBox,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <Text style={[styles.noticeText, { color: colors.textSecondary }]}>
-              Device lacks Android UNPROCESSED mic path — using flat VOICE_RECOGNITION capture.
-            </Text>
-          </View>
-        ) : null}
-
-        {/* Readout Strip */}
-        <View style={styles.metricsRow}>
-          <View
-            style={[
-              styles.metricCard,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <Text style={[styles.metricLabel, { color: colors.textMuted }]}>
-              Peak Band
-            </Text>
-            <Text style={[styles.metricVal, { color: colors.primary }]}>
-              {frame ? formatPeakFreq(frame.peakFreqHz) : '-- Hz'}
-            </Text>
-          </View>
-
-          <View
-            style={[
-              styles.metricCard,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <Text style={[styles.metricLabel, { color: colors.textMuted }]}>
-              Peak Level
-            </Text>
-            <Text style={[styles.metricVal, { color: colors.text }]}>
-              {frame
-                ? `${frame.peakLevelDb.toFixed(1)} dB${
-                    settings.weighting === 'Z' ? 'Z' : settings.weighting
-                  }`
-                : '-- dB'}
-            </Text>
-          </View>
-
-          <View
-            style={[
-              styles.metricCard,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <Text style={[styles.metricLabel, { color: colors.textMuted }]}>
-              Generator
-            </Text>
-            <Text
-              style={[
-                styles.metricVal,
-                {
-                  color:
-                    settings.generatorType !== 'off'
-                      ? colors.warning
-                      : colors.textMuted,
-                },
-              ]}
-            >
-              {settings.generatorType === 'off'
-                ? 'Off'
-                : settings.generatorType === 'sine'
-                ? `${settings.generatorSineHz} Hz`
-                : settings.generatorType.toUpperCase()}
-            </Text>
-          </View>
+        <View>
+          <Text style={[styles.microLabel, { color: colors.textMuted }]}>
+            PEAK FREQUENCY
+          </Text>
+          <Text style={[styles.peakFreqVal, { color: colors.text }]}>
+            {frame ? formatPeakFreq(frame.peakFreqHz) : '-- Hz'}
+          </Text>
         </View>
 
-        {/* Live RTA Spectrum Graph */}
+        <View style={styles.rightMetricCol}>
+          <Text style={[styles.microLabel, { color: colors.textMuted }]}>
+            PEAK LEVEL
+          </Text>
+          <Text style={[styles.peakLevelVal, { color: colors.accentBlue }]}>
+            {frame ? `${frame.peakLevelDb.toFixed(1)} dB` : '-- dB'}
+          </Text>
+        </View>
+      </View>
+
+      {/* Active Mode Subline & Legend */}
+      <View style={styles.sublineRow}>
+        <Text
+          style={[styles.modeSublineText, { color: colors.textMuted }]}
+          numberOfLines={1}
+        >
+          {modeSubline}
+        </Text>
+
+        <View style={styles.inlineLegend}>
+          <View style={styles.legendChip}>
+            <View
+              style={[
+                styles.legendDash,
+                { backgroundColor: colors.accentBlue },
+              ]}
+            />
+            <Text style={[styles.legendText, { color: colors.accentBlue }]}>
+              LIVE
+            </Text>
+          </View>
+          {settings.targetOverlay !== 'off' ? (
+            <View style={styles.legendChip}>
+              <View
+                style={[
+                  styles.legendDash,
+                  { backgroundColor: colors.emerald },
+                ]}
+              />
+              <Text style={[styles.legendText, { color: colors.emerald }]}>
+                TARGET
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      </View>
+
+      {/* Viewport-Locked Edge-to-Edge Spectrum Chart */}
+      <View style={styles.chartFlexArea} onLayout={onChartContainerLayout}>
         <FrequencyResponseChart
-          height={295}
-          minDb={20}
-          maxDb={105}
+          height={chartHeight}
+          minDb={30}
+          maxDb={100}
+          borderless
+          hideLegend
           rtaMode={{
             style: settings.displayStyle,
             liveBands: frame?.bands ?? [],
+            peakFreqHz: frame?.peakFreqHz,
             peakHold:
               settings.peakHold !== 'off' ? frame?.peakHold : undefined,
             snapshot: snapshotBands.length > 0 ? snapshotBands : undefined,
@@ -363,516 +422,407 @@ export const RtaScreen: React.FC = () => {
           }}
           emptyMessage={
             captureError
-              ? 'No real audio stream active.'
-              : 'Capturing initial 8192-sample FFT window...'
+              ? 'No real microphone stream active.'
+              : 'Capturing real-time 8192-point FFT spectrum...'
           }
         />
+      </View>
 
-        {/* Quick Toolbar */}
-        <View style={styles.toolbarRow}>
-          <TouchableOpacity
-            onPress={() => setIsFrozen(f => !f)}
-            style={[
-              styles.toolBtn,
-              {
-                backgroundColor: isFrozen ? colors.warning : colors.surface,
-                borderColor: isFrozen ? colors.warning : colors.border,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.toolBtnText,
-                { color: isFrozen ? '#090D14' : colors.text },
-              ]}
-            >
-              {isFrozen ? 'Unfreeze' : 'Freeze'}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={handleSnapshotToggle}
-            style={[
-              styles.toolBtn,
-              {
-                backgroundColor:
-                  snapshotBands.length > 0
-                    ? colors.accentBlue
-                    : colors.surface,
-                borderColor:
-                  snapshotBands.length > 0 ? colors.accentBlue : colors.border,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.toolBtnText,
-                { color: snapshotBands.length > 0 ? '#061018' : colors.text },
-              ]}
-            >
-              {snapshotBands.length > 0 ? 'Clear Snap' : 'Snapshot'}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={handleClearPeak}
-            style={[
-              styles.toolBtn,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <Text style={[styles.toolBtnText, { color: colors.textSecondary }]}>
-              Clear Peak
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={() => setSheetOpen(true)}
-            style={[
-              styles.toolBtnPrimary,
-              { backgroundColor: colors.primary },
-            ]}
-          >
-            <Text style={styles.toolBtnPrimaryText}>Settings</Text>
-          </TouchableOpacity>
-        </View>
-
-        {/* Compact Generator Quick Bar */}
-        <View
+      {/* 4-Button Pill Toolbar (FREEZE, SNAP, CLEAR, SETTINGS) */}
+      <View style={styles.toolbarRow}>
+        <TouchableOpacity
+          onPress={() => setIsFrozen(f => !f)}
+          activeOpacity={0.8}
           style={[
-            styles.genCard,
-            { backgroundColor: colors.surface, borderColor: colors.border },
+            styles.toolPill,
+            {
+              backgroundColor: isFrozen ? colors.primary : colors.surface,
+              borderColor: isFrozen ? colors.primary : colors.borderStrong,
+            },
           ]}
         >
-          <View style={styles.genHeader}>
-            <Text style={[styles.genTitle, { color: colors.text }]}>
-              Test Signal Generator
-            </Text>
-            <Text style={[styles.genVolLabel, { color: colors.textSecondary }]}>
-              Vol {Math.round(settings.generatorVolume * 100)}%
-            </Text>
-          </View>
-          <View style={styles.pillGroup}>
-            {(['off', 'pink', 'white', 'sine'] as GeneratorSignalType[]).map(
-              gType => {
-                const active = settings.generatorType === gType;
-                return (
-                  <TouchableOpacity
-                    key={gType}
-                    onPress={() =>
-                      applyGenerator(
-                        gType,
-                        settings.generatorSineHz,
-                        settings.generatorVolume,
-                      )
-                    }
-                    style={[
-                      styles.choicePill,
-                      {
-                        backgroundColor: active
-                          ? colors.primary
-                          : colors.surfaceMuted,
-                        borderColor: active ? colors.primary : colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.choiceText,
-                        { color: active ? '#04120E' : colors.textSecondary },
-                      ]}
-                    >
-                      {gType === 'off'
-                        ? 'Off'
-                        : gType === 'pink'
-                        ? 'Pink'
-                        : gType === 'white'
-                        ? 'White'
-                        : 'Sine'}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              },
-            )}
-          </View>
-        </View>
-      </ScrollView>
-
-      {/* Slide-Up RTA Settings & Generator Sheet */}
-      <SlideUpSheet
-        visible={sheetOpen}
-        title="RTA & Signal Settings"
-        onClose={() => setSheetOpen(false)}
-      >
-        <Text style={[styles.sectionHeading, { color: colors.textSecondary }]}>
-          Octave Resolution
-        </Text>
-        <View style={styles.pillWrap}>
-          {(['1/3', '1/6', '1/12', '1/24', 'raw'] as OctaveResolution[]).map(
-            res => {
-              const sel = settings.octaveResolution === res;
-              return (
-                <TouchableOpacity
-                  key={res}
-                  onPress={() =>
-                    setSettings(p => ({ ...p, octaveResolution: res }))
-                  }
-                  style={[
-                    styles.sheetPill,
-                    {
-                      backgroundColor: sel ? colors.primary : colors.surfaceMuted,
-                      borderColor: sel ? colors.primary : colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.sheetPillText,
-                      { color: sel ? '#04120E' : colors.text },
-                    ]}
-                  >
-                    {res === 'raw' ? 'Raw FFT' : `${res} Oct`}
-                  </Text>
-                </TouchableOpacity>
-              );
-            },
-          )}
-        </View>
-
-        <Text style={[styles.sectionHeading, { color: colors.textSecondary }]}>
-          Frequency Weighting
-        </Text>
-        <View style={styles.pillWrap}>
-          {(
-            [
-              { id: 'Z', label: 'Z (Flat)' },
-              { id: 'A', label: 'A-Weight' },
-              { id: 'C', label: 'C-Weight' },
-            ] as Array<{ id: WeightingMode; label: string }>
-          ).map(w => {
-            const sel = settings.weighting === w.id;
-            return (
-              <TouchableOpacity
-                key={w.id}
-                onPress={() => setSettings(p => ({ ...p, weighting: w.id }))}
-                style={[
-                  styles.sheetPill,
-                  {
-                    backgroundColor: sel ? colors.primary : colors.surfaceMuted,
-                    borderColor: sel ? colors.primary : colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.sheetPillText,
-                    { color: sel ? '#04120E' : colors.text },
-                  ]}
-                >
-                  {w.label}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-
-        <Text style={[styles.sectionHeading, { color: colors.textSecondary }]}>
-          Averaging / Decay
-        </Text>
-        <View style={styles.pillWrap}>
-          {(
-            ['fast', 'slow', 'exponential', 'infinite'] as RtaAveragingMode[]
-          ).map(avg => {
-            const sel = settings.averaging === avg;
-            return (
-              <TouchableOpacity
-                key={avg}
-                onPress={() => {
-                  processorRef.current.resetAveraging();
-                  setSettings(p => ({ ...p, averaging: avg }));
-                }}
-                style={[
-                  styles.sheetPill,
-                  {
-                    backgroundColor: sel ? colors.primary : colors.surfaceMuted,
-                    borderColor: sel ? colors.primary : colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.sheetPillText,
-                    { color: sel ? '#04120E' : colors.text },
-                  ]}
-                >
-                  {avg.charAt(0).toUpperCase() + avg.slice(1)}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-
-        <Text style={[styles.sectionHeading, { color: colors.textSecondary }]}>
-          Peak Hold
-        </Text>
-        <View style={styles.pillWrap}>
-          {(['off', 'timed', 'infinite'] as RtaPeakHoldMode[]).map(pk => {
-            const sel = settings.peakHold === pk;
-            return (
-              <TouchableOpacity
-                key={pk}
-                onPress={() => setSettings(p => ({ ...p, peakHold: pk }))}
-                style={[
-                  styles.sheetPill,
-                  {
-                    backgroundColor: sel ? colors.primary : colors.surfaceMuted,
-                    borderColor: sel ? colors.primary : colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.sheetPillText,
-                    { color: sel ? '#04120E' : colors.text },
-                  ]}
-                >
-                  {pk === 'off'
-                    ? 'Off'
-                    : pk === 'timed'
-                    ? 'Timed Decay'
-                    : 'Infinite'}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-          <TouchableOpacity
-            onPress={handleClearPeak}
-            style={[
-              styles.sheetPill,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.danger,
-              },
-            ]}
-          >
-            <Text style={[styles.sheetPillText, { color: colors.danger }]}>
-              Clear
-            </Text>
-          </TouchableOpacity>
-        </View>
-
-        <Text style={[styles.sectionHeading, { color: colors.textSecondary }]}>
-          Display Style
-        </Text>
-        <View style={styles.pillWrap}>
-          {(
-            [
-              { id: 'bars', label: 'Bars' },
-              { id: 'line', label: 'Line' },
-              { id: 'area', label: 'Filled Area' },
-            ] as Array<{ id: RtaDisplayStyle; label: string }>
-          ).map(st => {
-            const sel = settings.displayStyle === st.id;
-            return (
-              <TouchableOpacity
-                key={st.id}
-                onPress={() => setSettings(p => ({ ...p, displayStyle: st.id }))}
-                style={[
-                  styles.sheetPill,
-                  {
-                    backgroundColor: sel ? colors.primary : colors.surfaceMuted,
-                    borderColor: sel ? colors.primary : colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.sheetPillText,
-                    { color: sel ? '#04120E' : colors.text },
-                  ]}
-                >
-                  {st.label}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-
-        <Text style={[styles.sectionHeading, { color: colors.textSecondary }]}>
-          Target Curve Overlay
-        </Text>
-        <View style={styles.pillWrap}>
-          <TouchableOpacity
-            onPress={() => setSettings(p => ({ ...p, targetOverlay: 'off' }))}
-            style={[
-              styles.sheetPill,
-              {
-                backgroundColor:
-                  settings.targetOverlay === 'off'
-                    ? colors.primary
-                    : colors.surfaceMuted,
-                borderColor:
-                  settings.targetOverlay === 'off'
-                    ? colors.primary
-                    : colors.border,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.sheetPillText,
-                {
-                  color:
-                    settings.targetOverlay === 'off' ? '#04120E' : colors.text,
-                },
-              ]}
-            >
-              Off
-            </Text>
-          </TouchableOpacity>
-          {TARGET_CURVE_OPTIONS.map(tc => {
-            const sel = settings.targetOverlay === (tc.id as TargetCurveId);
-            return (
-              <TouchableOpacity
-                key={tc.id}
-                onPress={() =>
-                  setSettings(p => ({ ...p, targetOverlay: tc.id }))
-                }
-                style={[
-                  styles.sheetPill,
-                  {
-                    backgroundColor: sel ? colors.primary : colors.surfaceMuted,
-                    borderColor: sel ? colors.primary : colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.sheetPillText,
-                    { color: sel ? '#04120E' : colors.text },
-                  ]}
-                >
-                  {tc.shortLabel}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-
-        <Text style={[styles.sectionHeading, { color: colors.textSecondary }]}>
-          Signal Generator & Volume ({Math.round(settings.generatorVolume * 100)}%)
-        </Text>
-        <View style={styles.pillWrap}>
-          {[0.15, 0.3, 0.45, 0.65, 0.85, 1.0].map(v => {
-            const sel = Math.abs(settings.generatorVolume - v) < 0.04;
-            return (
-              <TouchableOpacity
-                key={`vol-${v}`}
-                onPress={() =>
-                  applyGenerator(
-                    settings.generatorType,
-                    settings.generatorSineHz,
-                    v,
-                  )
-                }
-                style={[
-                  styles.sheetPill,
-                  {
-                    backgroundColor: sel
-                      ? colors.accentBlue
-                      : colors.surfaceMuted,
-                    borderColor: sel ? colors.accentBlue : colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.sheetPillText,
-                    { color: sel ? '#041218' : colors.text },
-                  ]}
-                >
-                  {Math.round(v * 100)}%
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-
-        <Text style={[styles.sectionHeading, { color: colors.textSecondary }]}>
-          Sine Wave Frequency (Hz)
-        </Text>
-        <View style={styles.sineInputRow}>
-          <TextInput
-            value={sineInputText}
-            onChangeText={setSineInputText}
-            keyboardType="numeric"
-            placeholder="20 - 20000"
-            placeholderTextColor={colors.textMuted}
-            style={[
-              styles.sineInput,
-              {
-                color: colors.text,
-                backgroundColor: colors.surfaceMuted,
-                borderColor: colors.border,
-              },
-            ]}
+          <SnowflakeIcon
+            size={13}
+            color={isFrozen ? colors.onPrimary : colors.textSecondary}
           />
-          <TouchableOpacity
-            onPress={() => {
-              const parsed = Math.max(
-                20,
-                Math.min(20000, Number(sineInputText) || 1000),
-              );
-              setSineInputText(String(parsed));
-              applyGenerator(
-                settings.generatorType === 'off' ? 'sine' : settings.generatorType,
-                parsed,
-                settings.generatorVolume,
-              );
-            }}
-            style={[styles.applyBtn, { backgroundColor: colors.primary }]}
+          <Text
+            style={[
+              styles.toolPillText,
+              { color: isFrozen ? colors.onPrimary : colors.text },
+            ]}
           >
-            <Text style={styles.applyBtnText}>Play Hz</Text>
-          </TouchableOpacity>
-        </View>
+            FREEZE
+          </Text>
+        </TouchableOpacity>
 
-        <View style={styles.pillWrap}>
-          {SINE_PRESETS_HZ.map(hz => (
-            <TouchableOpacity
-              key={`sine-${hz}`}
-              onPress={() => {
-                setSineInputText(String(hz));
-                applyGenerator('sine', hz, settings.generatorVolume);
-              }}
+        <TouchableOpacity
+          onPress={handleSnapshotToggle}
+          activeOpacity={0.8}
+          style={[
+            styles.toolPill,
+            {
+              backgroundColor:
+                snapshotBands.length > 0
+                  ? colors.accentBlueMuted
+                  : colors.surface,
+              borderColor:
+                snapshotBands.length > 0
+                  ? colors.accentBlue
+                  : colors.borderStrong,
+            },
+          ]}
+        >
+          <SnapshotIcon
+            size={13}
+            color={
+              snapshotBands.length > 0
+                ? colors.accentBlue
+                : colors.textSecondary
+            }
+          />
+          <Text
+            style={[
+              styles.toolPillText,
+              {
+                color:
+                  snapshotBands.length > 0 ? colors.accentBlue : colors.text,
+              },
+            ]}
+          >
+            SNAP
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          onPress={handleClearPeak}
+          activeOpacity={0.8}
+          style={[
+            styles.toolPill,
+            {
+              backgroundColor: colors.surface,
+              borderColor: colors.borderStrong,
+            },
+          ]}
+        >
+          <ResetIcon size={13} color={colors.textSecondary} />
+          <Text style={[styles.toolPillText, { color: colors.text }]}>
+            CLEAR
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          onPress={() => setSheetOpen(true)}
+          activeOpacity={0.8}
+          style={[
+            styles.toolPill,
+            {
+              backgroundColor: colors.surface,
+              borderColor: colors.primary,
+            },
+          ]}
+        >
+          <SlidersIcon size={13} color={colors.primary} />
+          <Text style={[styles.toolPillText, { color: colors.primary }]}>
+            SETTINGS
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* Compact Collapsible Test Signal Generator Footer */}
+      <View
+        style={[
+          styles.generatorFooter,
+          { borderTopColor: colors.border },
+        ]}
+      >
+        <TouchableOpacity
+          onPress={() => setGenExpanded(e => !e)}
+          activeOpacity={0.8}
+          style={styles.genCollapsedHeader}
+        >
+          <View style={styles.genHeaderLeft}>
+            <Text style={[styles.microLabel, { color: colors.textMuted }]}>
+              TEST SIGNAL GENERATOR
+            </Text>
+            <View
               style={[
-                styles.sheetPill,
+                styles.genStatusPill,
                 {
                   backgroundColor:
-                    settings.generatorType === 'sine' &&
-                    settings.generatorSineHz === hz
-                      ? colors.warning
-                      : colors.surfaceMuted,
-                  borderColor: colors.border,
+                    settings.generatorType !== 'off'
+                      ? colors.primaryMuted
+                      : colors.surface,
+                  borderColor:
+                    settings.generatorType !== 'off'
+                      ? colors.primary
+                      : colors.borderStrong,
                 },
               ]}
             >
               <Text
                 style={[
-                  styles.sheetPillText,
+                  styles.genStatusText,
                   {
                     color:
-                      settings.generatorType === 'sine' &&
-                      settings.generatorSineHz === hz
-                        ? '#090D14'
-                        : colors.textSecondary,
+                      settings.generatorType !== 'off'
+                        ? colors.primary
+                        : colors.textMuted,
                   },
                 ]}
               >
-                {hz >= 1000 ? `${hz / 1000}k` : `${hz}`}
+                {settings.generatorType === 'off'
+                  ? 'OFF'
+                  : settings.generatorType === 'sine'
+                  ? `${settings.generatorSineHz} HZ`
+                  : settings.generatorType.toUpperCase()}
               </Text>
-            </TouchableOpacity>
-          ))}
+            </View>
+          </View>
+
+          {genExpanded ? (
+            <ChevronUpIcon size={15} color={colors.textMuted} />
+          ) : (
+            <ChevronDownIcon size={15} color={colors.textMuted} />
+          )}
+        </TouchableOpacity>
+
+        {genExpanded ? (
+          <View style={styles.genExpandedBody}>
+            <SegmentedControl<GeneratorSignalType>
+              value={settings.generatorType}
+              onChange={gType =>
+                applyGenerator(
+                  gType,
+                  settings.generatorSineHz,
+                  settings.generatorVolume,
+                )
+              }
+              options={[
+                { value: 'off', label: 'OFF' },
+                { value: 'pink', label: 'PINK' },
+                { value: 'white', label: 'WHITE' },
+                { value: 'sine', label: 'SINE' },
+              ]}
+            />
+
+            {settings.generatorType === 'sine' ? (
+              <View style={styles.sineSection}>
+                <View style={styles.sineInputRow}>
+                  <Text
+                    style={[styles.microLabel, { color: colors.textMuted }]}
+                  >
+                    SINE FREQUENCY (HZ)
+                  </Text>
+                  <TextInput
+                    value={sineInputText}
+                    onChangeText={setSineInputText}
+                    onBlur={commitSineInput}
+                    onSubmitEditing={commitSineInput}
+                    keyboardType="numeric"
+                    style={[
+                      styles.sineInput,
+                      {
+                        color: colors.text,
+                        backgroundColor: colors.surface,
+                        borderColor: colors.borderStrong,
+                      },
+                    ]}
+                  />
+                </View>
+
+                <View style={styles.sinePresetsRow}>
+                  {SINE_PRESETS_HZ.map(hz => {
+                    const active = settings.generatorSineHz === hz;
+                    return (
+                      <TouchableOpacity
+                        key={`sp-${hz}`}
+                        onPress={() => {
+                          setSineInputText(String(hz));
+                          applyGenerator(
+                            'sine',
+                            hz,
+                            settings.generatorVolume,
+                          );
+                        }}
+                        style={[
+                          styles.sineChip,
+                          {
+                            backgroundColor: active
+                              ? colors.primary
+                              : colors.surface,
+                            borderColor: active
+                              ? colors.primary
+                              : colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.sineChipText,
+                            {
+                              color: active
+                                ? colors.onPrimary
+                                : colors.textSecondary,
+                            },
+                          ]}
+                        >
+                          {hz >= 1000 ? `${hz / 1000}k` : hz}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+
+            <View style={styles.volRowHeader}>
+              <Text style={[styles.microLabel, { color: colors.textMuted }]}>
+                OUTPUT LEVEL
+              </Text>
+              <Text style={[styles.volPctText, { color: colors.primary }]}>
+                {Math.round(settings.generatorVolume * 100)}%
+              </Text>
+            </View>
+
+            <PrecisionSlider
+              min={0.05}
+              max={1.0}
+              step={0.05}
+              value={settings.generatorVolume}
+              onSlidingStateChange={setIsSlidingVol}
+              onChange={vol =>
+                applyGenerator(
+                  settings.generatorType,
+                  settings.generatorSineHz,
+                  vol,
+                )
+              }
+            />
+          </View>
+        ) : null}
+      </View>
+
+      {/* RTA Settings Slide-Up Sheet */}
+      <SlideUpSheet
+        visible={sheetOpen}
+        title="RTA Settings"
+        subtitle="SPECTRUM ANALYZER PARAMETERS"
+        onClose={() => setSheetOpen(false)}
+        scrollEnabled={!isSlidingVol}
+        footer={
+          <TouchableOpacity
+            onPress={() => setSheetOpen(false)}
+            activeOpacity={0.85}
+            style={[styles.applyBtn, { backgroundColor: colors.primary }]}
+          >
+            <Text style={[styles.applyBtnText, { color: colors.onPrimary }]}>
+              Apply Settings
+            </Text>
+          </TouchableOpacity>
+        }
+      >
+        <Text style={[styles.sheetSectionLabel, { color: colors.textMuted }]}>
+          RESOLUTION
+        </Text>
+        <SegmentedControl<OctaveResolution>
+          value={settings.octaveResolution}
+          onChange={octaveResolution =>
+            setSettings(p => ({ ...p, octaveResolution }))
+          }
+          options={[
+            { value: '1/3', label: '1/3' },
+            { value: '1/6', label: '1/6' },
+            { value: '1/12', label: '1/12' },
+            { value: '1/24', label: '1/24' },
+            { value: 'raw', label: 'FFT' },
+          ]}
+        />
+
+        <Text style={[styles.sheetSectionLabel, { color: colors.textMuted }]}>
+          WEIGHTING
+        </Text>
+        <SegmentedControl<WeightingMode>
+          value={settings.weighting}
+          onChange={weighting => setSettings(p => ({ ...p, weighting }))}
+          options={[
+            { value: 'Z', label: 'Z (FLAT)' },
+            { value: 'A', label: 'A-WT' },
+            { value: 'C', label: 'C-WT' },
+          ]}
+        />
+
+        <Text style={[styles.sheetSectionLabel, { color: colors.textMuted }]}>
+          AVERAGING
+        </Text>
+        <SegmentedControl<RtaAveragingMode>
+          value={settings.averaging}
+          onChange={averaging => setSettings(p => ({ ...p, averaging }))}
+          options={[
+            { value: 'fast', label: 'FAST' },
+            { value: 'slow', label: 'SLOW' },
+            { value: 'exponential', label: 'EXP' },
+            { value: 'infinite', label: 'INF' },
+          ]}
+        />
+
+        {/* Separate Full-Width Row for PEAK HOLD + Clear Action */}
+        <View style={styles.sheetRowHeader}>
+          <Text
+            style={[
+              styles.sheetSectionLabel,
+              { color: colors.textMuted, marginTop: 0, marginBottom: 0 },
+            ]}
+          >
+            PEAK HOLD
+          </Text>
+          <TouchableOpacity
+            onPress={handleClearPeak}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            style={styles.clearInlineBtn}
+          >
+            <ResetIcon size={12} color={colors.primary} />
+            <Text style={[styles.clearInlineText, { color: colors.primary }]}>
+              CLEAR PEAKS
+            </Text>
+          </TouchableOpacity>
         </View>
+        <SegmentedControl<RtaPeakHoldMode>
+          value={settings.peakHold}
+          onChange={peakHold => setSettings(p => ({ ...p, peakHold }))}
+          options={[
+            { value: 'off', label: 'OFF' },
+            { value: 'timed', label: '3S' },
+            { value: 'infinite', label: 'INF' },
+          ]}
+        />
+
+        {/* Separate Full-Width Row for DISPLAY STYLE */}
+        <Text style={[styles.sheetSectionLabel, { color: colors.textMuted }]}>
+          DISPLAY STYLE
+        </Text>
+        <SegmentedControl<RtaDisplayStyle>
+          value={settings.displayStyle}
+          onChange={displayStyle =>
+            setSettings(p => ({ ...p, displayStyle }))
+          }
+          options={[
+            { value: 'bars', label: 'BARS' },
+            { value: 'line', label: 'LINE' },
+            { value: 'area', label: 'FILL' },
+          ]}
+        />
+
+        <Text style={[styles.sheetSectionLabel, { color: colors.textMuted }]}>
+          TARGET CURVE OVERLAY
+        </Text>
+        <DropdownField<TargetCurveId | 'off'>
+          value={settings.targetOverlay}
+          options={targetOverlayDropdownOptions}
+          onSelect={targetOverlay =>
+            setSettings(p => ({ ...p, targetOverlay }))
+          }
+          modalTitle="RTA Target Curve Overlay"
+        />
       </SlideUpSheet>
     </View>
   );
@@ -882,154 +832,233 @@ const styles = StyleSheet.create({
   screen: {
     flex: 1,
   },
-  content: {
-    padding: 14,
-    gap: 12,
-    paddingBottom: 28,
+  btPadding: {
+    paddingHorizontal: 16,
   },
   errorBox: {
-    borderRadius: 12,
+    marginHorizontal: 16,
+    marginTop: 6,
+    borderRadius: 10,
     borderWidth: 1,
-    padding: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
   },
   errorText: {
     fontFamily: FONTS.medium,
-    fontSize: 12.5,
+    fontSize: 11.5,
   },
-  noticeBox: {
-    borderRadius: 10,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  noticeText: {
-    fontFamily: FONTS.regular,
-    fontSize: 11,
-  },
-  metricsRow: {
+  telemetryStrip: {
     flexDirection: 'row',
+    alignItems: 'flex-end',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingTop: 6,
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  rightMetricCol: {
+    alignItems: 'flex-end',
+  },
+  microLabel: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 10,
+    letterSpacing: 1.0,
+  },
+  peakFreqVal: {
+    fontFamily: FONTS.bold,
+    fontSize: 32,
+    lineHeight: 38,
+    letterSpacing: -0.8,
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
+  },
+  peakLevelVal: {
+    fontFamily: FONTS.bold,
+    fontSize: 32,
+    lineHeight: 38,
+    letterSpacing: -0.8,
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
+  },
+  sublineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    paddingBottom: 4,
     gap: 8,
   },
-  metricCard: {
+  modeSublineText: {
     flex: 1,
-    borderRadius: 13,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    fontFamily: FONTS.semiBold,
+    fontSize: 9.5,
+    letterSpacing: 0.8,
   },
-  metricLabel: {
-    fontFamily: FONTS.medium,
-    fontSize: 10.5,
+  inlineLegend: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
   },
-  metricVal: {
+  legendChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  legendDash: {
+    width: 8,
+    height: 2.5,
+    borderRadius: 1.5,
+  },
+  legendText: {
     fontFamily: FONTS.bold,
-    fontSize: 13.5,
-    marginTop: 2,
+    fontSize: 9.5,
+    letterSpacing: 0.6,
+  },
+  chartFlexArea: {
+    flex: 1,
+    minHeight: 160,
+    paddingHorizontal: 6,
+    justifyContent: 'center',
   },
   toolbarRow: {
     flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
     gap: 8,
   },
-  toolBtn: {
+  toolPill: {
     flex: 1,
-    borderRadius: 12,
+    minHeight: 44,
+    borderRadius: 22,
     borderWidth: 1,
-    paddingVertical: 10,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: 6,
   },
-  toolBtnText: {
-    fontFamily: FONTS.semiBold,
-    fontSize: 12,
-  },
-  toolBtnPrimary: {
-    flex: 1.1,
-    borderRadius: 12,
-    paddingVertical: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  toolBtnPrimaryText: {
+  toolPillText: {
     fontFamily: FONTS.bold,
-    fontSize: 12,
-    color: '#04120E',
+    fontSize: 10,
+    letterSpacing: 0.6,
   },
-  genCard: {
-    borderRadius: 15,
-    borderWidth: 1,
-    padding: 12,
+  generatorFooter: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 16,
+    paddingBottom: 6,
   },
-  genHeader: {
+  genCollapsedHeader: {
+    minHeight: 46,
     flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 8,
-  },
-  genTitle: {
-    fontFamily: FONTS.semiBold,
-    fontSize: 13,
-  },
-  genVolLabel: {
-    fontFamily: FONTS.medium,
-    fontSize: 12,
-  },
-  pillGroup: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  choicePill: {
-    flex: 1,
-    borderRadius: 10,
-    borderWidth: 1,
-    paddingVertical: 7,
     alignItems: 'center',
+    justifyContent: 'space-between',
   },
-  choiceText: {
-    fontFamily: FONTS.semiBold,
-    fontSize: 12,
-  },
-  sectionHeading: {
-    fontFamily: FONTS.semiBold,
-    fontSize: 12,
-    marginTop: 12,
-    marginBottom: 6,
-  },
-  pillWrap: {
+  genHeaderLeft: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
+    alignItems: 'center',
     gap: 8,
   },
-  sheetPill: {
+  genStatusPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
     borderRadius: 10,
     borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
   },
-  sheetPillText: {
-    fontFamily: FONTS.medium,
-    fontSize: 12,
+  genStatusText: {
+    fontFamily: FONTS.bold,
+    fontSize: 9.5,
+    letterSpacing: 0.6,
+    fontVariant: ['tabular-nums'],
+  },
+  genExpandedBody: {
+    paddingBottom: 6,
+  },
+  sineSection: {
+    marginTop: 10,
   },
   sineInputRow: {
     flexDirection: 'row',
-    gap: 8,
+    alignItems: 'center',
+    justifyContent: 'space-between',
     marginBottom: 8,
   },
   sineInput: {
-    flex: 1,
-    borderRadius: 10,
+    width: 88,
+    minHeight: 38,
+    borderRadius: 8,
     borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    fontFamily: FONTS.medium,
+    paddingHorizontal: 10,
+    textAlign: 'center',
+    fontFamily: FONTS.semiBold,
     fontSize: 13,
+    fontVariant: ['tabular-nums'],
+  },
+  sinePresetsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  sineChip: {
+    minHeight: 32,
+    paddingHorizontal: 9,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sineChipText: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
+  },
+  volRowHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 10,
+    marginBottom: -4,
+  },
+  volPctText: {
+    fontFamily: FONTS.bold,
+    fontSize: 11.5,
+    fontVariant: ['tabular-nums'],
+  },
+  sheetSectionLabel: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 10,
+    letterSpacing: 1.0,
+    marginTop: 14,
+    marginBottom: 7,
+  },
+  sheetRowHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 14,
+    marginBottom: 7,
+  },
+  clearInlineBtn: {
+    minHeight: 30,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 4,
+  },
+  clearInlineText: {
+    fontFamily: FONTS.bold,
+    fontSize: 10,
+    letterSpacing: 0.7,
   },
   applyBtn: {
-    borderRadius: 10,
-    paddingHorizontal: 16,
+    minHeight: 48,
+    borderRadius: 24,
+    alignItems: 'center',
     justifyContent: 'center',
   },
   applyBtnText: {
     fontFamily: FONTS.bold,
-    fontSize: 12.5,
-    color: '#04120E',
+    fontSize: 14,
   },
 });

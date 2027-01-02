@@ -1,6 +1,13 @@
 import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-import Svg, { Circle, Line, Path, Rect, Text as SvgText } from 'react-native-svg';
+import Svg, {
+  Circle,
+  Line,
+  Path,
+  Polyline,
+  Rect,
+  Text as SvgText,
+} from 'react-native-svg';
 import { useApp } from '../context/AppContext';
 import { FONTS } from '../theme';
 
@@ -8,76 +15,99 @@ export const MicPlacementVisual: React.FC = () => {
   const { colors } = useApp();
 
   return (
-    <View
-      style={[
-        styles.card,
-        { backgroundColor: colors.surface, borderColor: colors.border },
-      ]}
-    >
-      <Svg width={110} height={88} viewBox="0 0 110 88">
-        {/* Seat Backrest & Headrest */}
-        <Path
-          d="M 28 78 L 36 36 Q 38 28 45 28 L 52 28 Q 56 28 55 36 L 48 78 Z"
-          fill={colors.surfaceMuted}
-          stroke={colors.border}
-          strokeWidth={1.6}
-        />
-        <Rect
-          x={38}
-          y={10}
-          width={17}
-          height={16}
-          rx={6}
-          fill={colors.surfaceElevated}
-          stroke={colors.border}
-          strokeWidth={1.6}
-        />
-
-        {/* Ear-height horizontal guide */}
-        <Line
-          x1={56}
-          y1={18}
-          x2={95}
-          y2={18}
-          stroke={colors.primary}
-          strokeWidth={1.2}
-          strokeDasharray="3,3"
-        />
-
-        {/* Microphone Icon at Driver Ear Height */}
+    <View style={styles.row}>
+      <Svg width={86} height={82} viewBox="0 0 86 82">
+        {/* Driver seat backrest + headrest outline */}
         <Circle
-          cx={74}
-          cy={18}
-          r={11}
-          fill={colors.primaryMuted}
-          stroke={colors.primary}
+          cx={23}
+          cy={20}
+          r={8}
+          fill="none"
+          stroke={colors.textMuted}
           strokeWidth={1.5}
         />
-        <Rect x={71.5} y={12} width={5} height={9} rx={2.5} fill={colors.primary} />
         <Path
-          d="M 69 18 Q 74 25 79 18 M 74 23 L 74 27"
-          stroke={colors.primary}
-          strokeWidth={1.4}
+          d="M 15 74 L 18 34 Q 19 29 24 29 L 27 29 Q 31 29 30 35 L 26 74"
           fill="none"
+          stroke={colors.textMuted}
+          strokeWidth={1.5}
+          strokeLinecap="round"
         />
+
+        {/* Driver profile silhouette circle */}
+        <Circle
+          cx={42}
+          cy={22}
+          r={8}
+          fill="none"
+          stroke={colors.textSecondary}
+          strokeWidth={1.5}
+        />
+        <Path
+          d="M 35 74 L 37 36 Q 38 31 43 31 L 47 31"
+          fill="none"
+          stroke={colors.textSecondary}
+          strokeWidth={1.5}
+          strokeLinecap="round"
+        />
+
+        {/* Dashed ear-height alignment line */}
+        <Line
+          x1={50}
+          y1={22}
+          x2={64}
+          y2={22}
+          stroke={colors.textMuted}
+          strokeWidth={1}
+          strokeDasharray="2,2"
+        />
+
+        {/* Vertical 90-deg upward microphone & amber arrow */}
+        <Line
+          x1={66}
+          y1={36}
+          x2={66}
+          y2={14}
+          stroke={colors.primary}
+          strokeWidth={2}
+          strokeLinecap="round"
+        />
+        <Polyline
+          points="62.5 18 66 13.5 69.5 18"
+          fill="none"
+          stroke={colors.primary}
+          strokeWidth={2}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <Rect
+          x={64}
+          y={22}
+          width={4}
+          height={10}
+          rx={2}
+          fill={colors.primary}
+        />
+
         <SvgText
-          x={74}
-          y={42}
+          x={66}
+          y={48}
           fontSize={8}
-          fontWeight="bold"
+          fontFamily={FONTS.bold}
           fill={colors.primary}
           textAnchor="middle"
         >
-          EAR HEIGHT
+          EAR
         </SvgText>
       </Svg>
 
-      <View style={styles.infoCol}>
-        <Text style={[styles.heading, { color: colors.text }]}>
-          Driver Ear Position
+      <View style={styles.textCol}>
+        <Text style={[styles.microLabel, { color: colors.textMuted }]}>
+          MIC PLACEMENT
         </Text>
-        <Text style={[styles.sub, { color: colors.textSecondary }]}>
-          Hold or mount mic at headrest ear height, pointing up. Close doors & windows.
+        <Text style={[styles.bodyText, { color: colors.text }]}>
+          Hold or mount microphone at driver’s ear height, pointed upward at
+          90°.
         </Text>
       </View>
     </View>
@@ -85,25 +115,24 @@ export const MicPlacementVisual: React.FC = () => {
 };
 
 const styles = StyleSheet.create({
-  card: {
+  row: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderRadius: 16,
-    borderWidth: 1,
-    padding: 12,
-    gap: 12,
+    gap: 14,
+    paddingVertical: 4,
   },
-  infoCol: {
+  textCol: {
     flex: 1,
   },
-  heading: {
+  microLabel: {
     fontFamily: FONTS.semiBold,
-    fontSize: 14,
-    marginBottom: 2,
+    fontSize: 10,
+    letterSpacing: 1.0,
+    marginBottom: 4,
   },
-  sub: {
+  bodyText: {
     fontFamily: FONTS.regular,
-    fontSize: 12,
-    lineHeight: 17,
+    fontSize: 13,
+    lineHeight: 19,
   },
 });

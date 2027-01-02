@@ -2,8 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   AppState,
-  ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
@@ -12,8 +12,16 @@ import {
 import { useIsFocused } from '@react-navigation/native';
 import { BluetoothNoticeBanner } from '../components/BluetoothNoticeBanner';
 import { SplArcGauge } from '../components/LevelMeter';
+import { PrecisionSlider } from '../components/PrecisionSlider';
+import { SegmentedControl } from '../components/SegmentedControl';
 import { SlideUpSheet } from '../components/SlideUpSheet';
 import { TopHeader } from '../components/TopHeader';
+import {
+  EarWaveIcon,
+  ResetIcon,
+  SaveIcon,
+  SlidersIcon,
+} from '../components/VectorIcons';
 import { useApp } from '../context/AppContext';
 import { interpolateMicSensitivityDb } from '../dsp/calibration';
 import { decodeBase64ToFloat32 } from '../dsp/fft';
@@ -31,7 +39,7 @@ import {
   WeightingMode,
 } from '../types';
 
-const SPL_OWNER = 'spl-screen';
+const SPL_OWNER = 'spl';
 
 export const SplScreen: React.FC = () => {
   const {
@@ -39,43 +47,46 @@ export const SplScreen: React.FC = () => {
     micPermissionGranted,
     requestMicPermission,
     routeInfo,
-    selectMicrophone,
     activeMicCalibration,
-    importCalibrationForActiveMic,
     updateSplOffsetForActiveMic,
     saveToHistory,
   } = useApp();
   const isFocused = useIsFocused();
 
   const [settings, setSettings] = useState<SplSettings>({
-    weighting: 'A',
-    response: 'fast',
+    weighting: 'C',
+    response: 'slow',
     peakHoldEnabled: true,
   });
 
   const [reading, setReading] = useState<SplFrameReading | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [offsetInput, setOffsetInput] = useState('0.0');
+  const [isSlidingOffset, setIsSlidingOffset] = useState(false);
+  const [offsetValue, setOffsetValue] = useState(0);
   const [refSplInput, setRefSplInput] = useState('94.0');
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [resumeEpoch, setResumeEpoch] = useState(0);
 
-  const processorRef = useRef(new SplRealtimeProcessor(48000, 'A', 'fast'));
+  const processorRef = useRef(new SplRealtimeProcessor(48000, 'C', 'slow'));
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const calRef = useRef(activeMicCalibration);
   calRef.current = activeMicCalibration;
-  const latestOffsetRef = useRef<number>(activeMicCalibration?.splOffsetDb ?? 0);
-  const savedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestOffsetRef = useRef<number>(
+    activeMicCalibration?.splOffsetDb ?? 0,
+  );
+  const savedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
 
   useEffect(() => {
     const off = activeMicCalibration?.splOffsetDb ?? 0;
     latestOffsetRef.current = off;
-    setOffsetInput(String(off));
+    setOffsetValue(off);
   }, [activeMicCalibration?.micId, activeMicCalibration?.splOffsetDb]);
 
-  // Reset min/max/Leq stats whenever the active hardware microphone changes
+  // Reset min/max/Leq stats whenever active hardware microphone changes
   useEffect(() => {
     processorRef.current.resetStats();
   }, [routeInfo?.selectedInputId]);
@@ -101,7 +112,7 @@ export const SplScreen: React.FC = () => {
 
   useEffect(() => {
     if (!isFocused) {
-      DSPAudioEngine.releaseLiveCapture(SPL_OWNER);
+      DSPAudioEngine.stopLiveCapture(SPL_OWNER);
       return;
     }
 
@@ -122,9 +133,9 @@ export const SplScreen: React.FC = () => {
 
       try {
         setCaptureError(null);
-        const info = await DSPAudioEngine.acquireLiveCapture(SPL_OWNER, 2048);
+        const info = await DSPAudioEngine.startLiveCapture(2048, SPL_OWNER);
         if (!active) {
-          DSPAudioEngine.releaseLiveCapture(SPL_OWNER);
+          DSPAudioEngine.stopLiveCapture(SPL_OWNER);
           return;
         }
         processorRef.current.configure(
@@ -145,7 +156,10 @@ export const SplScreen: React.FC = () => {
             s.response,
           );
 
-          const cal1kDeviation = interpolateMicSensitivityDb(cal?.points, 1000);
+          const cal1kDeviation = interpolateMicSensitivityDb(
+            cal?.points,
+            1000,
+          );
           const userOffset = cal?.splOffsetDb ?? 0;
           const totalOffset =
             NOMINAL_DBFS_TO_SPL_OFFSET_DB + userOffset - cal1kDeviation;
@@ -168,7 +182,7 @@ export const SplScreen: React.FC = () => {
       active = false;
       frameSub?.remove();
       errSub?.remove();
-      DSPAudioEngine.releaseLiveCapture(SPL_OWNER);
+      DSPAudioEngine.stopLiveCapture(SPL_OWNER);
     };
   }, [isFocused, micPermissionGranted, requestMicPermission, resumeEpoch]);
 
@@ -178,7 +192,7 @@ export const SplScreen: React.FC = () => {
         activeMicCalibration.points.length > 0),
   );
 
-  const weightingLabel =
+  const weightingUnit =
     settings.weighting === 'A'
       ? 'dBA'
       : settings.weighting === 'C'
@@ -195,7 +209,7 @@ export const SplScreen: React.FC = () => {
     const item: SplSavedReading = {
       id: `spl_${now.getTime()}`,
       kind: 'spl_reading',
-      name: `SPL Check (${reading.currentDb.toFixed(1)} ${weightingLabel})`,
+      name: `Driver Ear — ${reading.leqDb.toFixed(1)} ${weightingUnit}`,
       createdAt: now.toISOString(),
       micName: routeInfo?.selectedInputName ?? 'Internal Microphone',
       isCalibrated: isMicCalibrated,
@@ -209,27 +223,34 @@ export const SplScreen: React.FC = () => {
       peakDb: Number(reading.peakDb.toFixed(1)),
     };
     await saveToHistory(item);
-    setSavedNotice('Saved SPL reading to History');
+    setSavedNotice('Saved SPL log to History');
     if (savedNoticeTimerRef.current) {
       clearTimeout(savedNoticeTimerRef.current);
     }
     savedNoticeTimerRef.current = setTimeout(() => setSavedNotice(null), 2600);
   };
 
-  const adjustOffsetBy = async (delta: number) => {
-    const next = Math.max(
-      -60,
-      Math.min(60, Number((latestOffsetRef.current + delta).toFixed(1))),
-    );
-    latestOffsetRef.current = next;
-    setOffsetInput(String(next));
-    await updateSplOffsetForActiveMic(next);
+  const commitOffsetValue = async (nextVal: number) => {
+    const clamped = Math.max(-30, Math.min(30, Number(nextVal.toFixed(1))));
+    latestOffsetRef.current = clamped;
+    setOffsetValue(clamped);
+    await updateSplOffsetForActiveMic(clamped);
     processorRef.current.resetStats();
+  };
+
+  const adjustOffsetBy = async (delta: number) => {
+    const next = Number((latestOffsetRef.current + delta).toFixed(1));
+    await commitOffsetValue(next);
   };
 
   const handleMatchExternalMeter = async () => {
     const targetSpl = Number(refSplInput);
-    if (!reading || !Number.isFinite(targetSpl) || targetSpl < 25 || targetSpl > 140) {
+    if (
+      !reading ||
+      !Number.isFinite(targetSpl) ||
+      targetSpl < 25 ||
+      targetSpl > 140
+    ) {
       Alert.alert(
         'Invalid Reference',
         'Enter a valid reference SPL between 25 and 140 dB while live audio is active.',
@@ -240,357 +261,433 @@ export const SplScreen: React.FC = () => {
       activeMicCalibration?.points,
       1000,
     );
-    // Match against weightedDbfs so live calibration aligns with external dBA/dBC/dBZ meter to 0.0 dB
     const unoffsetSpl =
       reading.weightedDbfs + NOMINAL_DBFS_TO_SPL_OFFSET_DB - cal1kDeviation;
     const requiredOffset = Number((targetSpl - unoffsetSpl).toFixed(1));
-    latestOffsetRef.current = requiredOffset;
-    setOffsetInput(String(requiredOffset));
-    await updateSplOffsetForActiveMic(requiredOffset);
+    const clamped = Math.max(-60, Math.min(60, requiredOffset));
+    latestOffsetRef.current = clamped;
+    setOffsetValue(clamped);
+    await updateSplOffsetForActiveMic(clamped);
     processorRef.current.resetStats();
   };
 
+  const isLive = Boolean(reading && !captureError);
+  const curSpl = reading?.currentDb ?? 0;
+  const isClip = Boolean(reading?.isClipping);
+
+  // Top-right acoustic status badge
+  let badgeText = 'READY';
+  let badgeColor = colors.textMuted;
+  let badgeBg = colors.surface;
+  if (isLive) {
+    if (isClip || curSpl >= 102) {
+      badgeText = isClip ? 'CLIPPING' : 'DANGER SPL';
+      badgeColor = colors.danger;
+      badgeBg = colors.dangerBg;
+    } else if (curSpl >= 85) {
+      badgeText = 'HIGH LEVEL';
+      badgeColor = colors.primary;
+      badgeBg = colors.warningBg;
+    } else {
+      badgeText = 'OPTIMAL';
+      badgeColor = colors.emerald;
+      badgeBg = colors.emeraldMuted;
+    }
+  }
+
+  const formattedOffsetStr = `${offsetValue >= 0 ? '+' : ''}${offsetValue.toFixed(
+    1,
+  )} DB`;
+  const topModePillText = `${weightingUnit.toUpperCase()} · ${settings.response.toUpperCase()} · ${formattedOffsetStr}`;
+
+  const sliderClampedVal = Math.max(-30, Math.min(30, offsetValue));
+
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg }]}>
-      <TopHeader
-        title="SPL Meter"
-        subtitle={`${weightingLabel} • ${settings.response.toUpperCase()}`}
-      />
-      <BluetoothNoticeBanner />
+      <TopHeader title="SPL Meter" />
 
-      <ScrollView
-        contentContainerStyle={styles.content}
-        showsVerticalScrollIndicator={false}
-      >
-        {captureError ? (
-          <View
-            style={[
-              styles.errorBox,
-              { backgroundColor: colors.dangerBg, borderColor: colors.danger },
-            ]}
-          >
-            <Text style={[styles.errorText, { color: colors.danger }]}>
-              {captureError}
-            </Text>
-          </View>
-        ) : null}
+      <View style={styles.btPadding}>
+        <BluetoothNoticeBanner />
+      </View>
 
-        {/* Honest Calibration Status Pill */}
+      {captureError ? (
         <View
           style={[
-            styles.calBanner,
+            styles.errorBox,
+            { backgroundColor: colors.dangerBg, borderColor: colors.danger },
+          ]}
+        >
+          <Text style={[styles.errorText, { color: colors.danger }]}>
+            {captureError}
+          </Text>
+        </View>
+      ) : null}
+
+      {/* Top Mode Pill (opens SPL Settings Sheet) + Status Badge */}
+      <View style={styles.topPillsRow}>
+        <TouchableOpacity
+          onPress={() => setSheetOpen(true)}
+          activeOpacity={0.8}
+          style={[
+            styles.modeConfigPill,
             {
-              backgroundColor: isMicCalibrated
-                ? colors.successBg
-                : colors.surface,
-              borderColor: isMicCalibrated ? colors.success : colors.border,
+              backgroundColor: colors.surface,
+              borderColor: colors.borderStrong,
             },
           ]}
         >
-          <Text
-            style={[
-              styles.calBannerText,
-              {
-                color: isMicCalibrated ? colors.success : colors.textSecondary,
-              },
-            ]}
-          >
-            {isMicCalibrated
-              ? `Calibrated Mic (${
-                  (activeMicCalibration?.splOffsetDb ?? 0) >= 0 ? '+' : ''
-                }${(activeMicCalibration?.splOffsetDb ?? 0).toFixed(1)} dB offset)`
-              : 'Uncalibrated Absolute SPL — tap Settings to enter mic offset'}
+          <SlidersIcon size={13} color={colors.primary} />
+          <Text style={[styles.modeConfigText, { color: colors.text }]}>
+            {topModePillText}
           </Text>
-        </View>
+        </TouchableOpacity>
 
-        {/* Main SPL Gauge */}
         <View
           style={[
-            styles.gaugeCard,
-            { backgroundColor: colors.surface, borderColor: colors.border },
+            styles.levelBadge,
+            {
+              backgroundColor: badgeBg,
+              borderColor: isLive ? badgeColor : colors.border,
+            },
           ]}
         >
-          <SplArcGauge
-            splDb={reading?.currentDb ?? 0}
-            weightingLabel={`${weightingLabel} • ${
-              settings.response.charAt(0).toUpperCase() +
-              settings.response.slice(1)
-            }`}
-            isClipping={reading?.isClipping ?? false}
-            isActive={Boolean(reading && !captureError)}
-          />
-
-          {/* Quick Weighting & Response Switchers */}
-          <View style={styles.quickPillsRow}>
-            {(['A', 'C', 'Z'] as WeightingMode[]).map(w => {
-              const sel = settings.weighting === w;
-              return (
-                <TouchableOpacity
-                  key={w}
-                  onPress={() => {
-                    processorRef.current.resetStats();
-                    setSettings(p => ({ ...p, weighting: w }));
-                  }}
-                  style={[
-                    styles.quickPill,
-                    {
-                      backgroundColor: sel
-                        ? colors.primary
-                        : colors.surfaceMuted,
-                      borderColor: sel ? colors.primary : colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.quickPillText,
-                      { color: sel ? '#04120E' : colors.textSecondary },
-                    ]}
-                  >
-                    dB{w}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-
-            {(['fast', 'slow', 'impulse'] as SplResponseMode[]).map(r => {
-              const sel = settings.response === r;
-              return (
-                <TouchableOpacity
-                  key={r}
-                  onPress={() => setSettings(p => ({ ...p, response: r }))}
-                  style={[
-                    styles.quickPill,
-                    {
-                      backgroundColor: sel
-                        ? colors.accentBlue
-                        : colors.surfaceMuted,
-                      borderColor: sel ? colors.accentBlue : colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.quickPillText,
-                      { color: sel ? '#041018' : colors.textSecondary },
-                    ]}
-                  >
-                    {r === 'impulse'
-                      ? 'Imp'
-                      : r.charAt(0).toUpperCase() + r.slice(1)}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
+          <EarWaveIcon size={12} color={badgeColor} />
+          <Text style={[styles.levelBadgeText, { color: badgeColor }]}>
+            {badgeText}
+          </Text>
         </View>
+      </View>
 
-        {/* Min / Average (Leq) / Max / Peak Hold Cards */}
-        <View style={styles.statsGrid}>
+      {/* Centered Precision Circular Arc Gauge */}
+      <View style={styles.gaugeCenterContainer}>
+        <SplArcGauge
+          splDb={curSpl}
+          weightingLabel={
+            isLive
+              ? `${weightingUnit.toUpperCase()} · LIVE`
+              : `${weightingUnit.toUpperCase()} · PAUSED`
+          }
+          isClipping={isClip}
+          isActive={isLive}
+        />
+        {savedNotice ? (
+          <Text style={[styles.savedNoticeText, { color: colors.emerald }]}>
+            {savedNotice}
+          </Text>
+        ) : null}
+      </View>
+
+      {/* 2x2 Hairline-Separated Metric Grid (MIN, MAX, AVG LEQ, PEAK HOLD) */}
+      <View
+        style={[
+          styles.metricsGrid,
+          {
+            borderTopColor: colors.border,
+            borderBottomColor: colors.border,
+          },
+        ]}
+      >
+        <View
+          style={[
+            styles.metricsRow,
+            { borderBottomColor: colors.border },
+          ]}
+        >
           <View
             style={[
-              styles.statBox,
-              { backgroundColor: colors.surface, borderColor: colors.border },
+              styles.metricCell,
+              styles.metricCellLeft,
+              { borderRightColor: colors.border },
             ]}
           >
-            <Text style={[styles.statLabel, { color: colors.textMuted }]}>
+            <Text style={[styles.metricLabel, { color: colors.textMuted }]}>
               MIN
             </Text>
-            <Text style={[styles.statVal, { color: colors.text }]}>
-              {reading ? `${reading.minDb.toFixed(1)}` : '--'}
+            <Text style={[styles.metricVal, { color: colors.text }]}>
+              {reading && reading.minDb > 0
+                ? `${reading.minDb.toFixed(1)} ${weightingUnit}`
+                : `-- ${weightingUnit}`}
             </Text>
           </View>
 
-          <View
-            style={[
-              styles.statBox,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <Text style={[styles.statLabel, { color: colors.textMuted }]}>
-              AVG (Leq)
-            </Text>
-            <Text style={[styles.statVal, { color: colors.primary }]}>
-              {reading ? `${reading.leqDb.toFixed(1)}` : '--'}
-            </Text>
-          </View>
-
-          <View
-            style={[
-              styles.statBox,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <Text style={[styles.statLabel, { color: colors.textMuted }]}>
+          <View style={styles.metricCell}>
+            <Text style={[styles.metricLabel, { color: colors.textMuted }]}>
               MAX
             </Text>
-            <Text style={[styles.statVal, { color: colors.warning }]}>
-              {reading ? `${reading.maxDb.toFixed(1)}` : '--'}
+            <Text style={[styles.metricVal, { color: colors.primary }]}>
+              {reading && reading.maxDb > 0
+                ? `${reading.maxDb.toFixed(1)} ${weightingUnit}`
+                : `-- ${weightingUnit}`}
             </Text>
           </View>
-
-          {settings.peakHoldEnabled ? (
-            <View
-              style={[
-                styles.statBox,
-                { backgroundColor: colors.surface, borderColor: colors.border },
-              ]}
-            >
-              <Text style={[styles.statLabel, { color: colors.textMuted }]}>
-                PEAK HOLD
-              </Text>
-              <Text style={[styles.statVal, { color: colors.danger }]}>
-                {reading ? `${reading.peakDb.toFixed(1)}` : '--'}
-              </Text>
-            </View>
-          ) : null}
         </View>
 
-        {savedNotice ? (
+        <View style={styles.metricsRowNoBorder}>
           <View
             style={[
-              styles.savedToast,
-              { backgroundColor: colors.successBg, borderColor: colors.success },
+              styles.metricCell,
+              styles.metricCellLeft,
+              { borderRightColor: colors.border },
             ]}
           >
-            <Text style={[styles.savedToastText, { color: colors.success }]}>
-              {savedNotice}
+            <Text style={[styles.metricLabel, { color: colors.textMuted }]}>
+              AVG (LEQ)
+            </Text>
+            <Text style={[styles.metricVal, { color: colors.accentBlue }]}>
+              {reading
+                ? `${reading.leqDb.toFixed(1)} ${weightingUnit}`
+                : `-- ${weightingUnit}`}
             </Text>
           </View>
-        ) : null}
 
-        {/* Action Buttons */}
-        <View style={styles.actionsRow}>
-          <TouchableOpacity
-            onPress={handleResetStats}
-            style={[
-              styles.secondaryBtn,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <Text style={[styles.secondaryBtnText, { color: colors.text }]}>
-              Reset Stats
+          <View style={styles.metricCell}>
+            <Text style={[styles.metricLabel, { color: colors.textMuted }]}>
+              PEAK HOLD
             </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={handleSaveReading}
-            disabled={!reading}
-            style={[
-              styles.secondaryBtn,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.primary,
-                opacity: reading ? 1 : 0.45,
-              },
-            ]}
-          >
-            <Text style={[styles.secondaryBtnText, { color: colors.primary }]}>
-              Save to History
+            <Text
+              style={[
+                styles.metricVal,
+                {
+                  color: settings.peakHoldEnabled
+                    ? colors.text
+                    : colors.textMuted,
+                },
+              ]}
+            >
+              {!settings.peakHoldEnabled
+                ? 'Off'
+                : reading
+                ? `${reading.peakDb.toFixed(1)} ${weightingUnit}`
+                : `-- ${weightingUnit}`}
             </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={() => setSheetOpen(true)}
-            style={[styles.primaryBtn, { backgroundColor: colors.primary }]}
-          >
-            <Text style={styles.primaryBtnText}>Settings</Text>
-          </TouchableOpacity>
+          </View>
         </View>
-      </ScrollView>
+      </View>
 
-      {/* Slide-Up SPL Calibration & Settings Sheet */}
+      {/* Bottom Action Bar: Reset + Save to History */}
+      <View style={styles.bottomActionRow}>
+        <TouchableOpacity
+          onPress={handleResetStats}
+          activeOpacity={0.8}
+          style={[
+            styles.resetBtn,
+            {
+              backgroundColor: colors.surface,
+              borderColor: colors.borderStrong,
+            },
+          ]}
+        >
+          <ResetIcon size={15} color={colors.text} />
+          <Text style={[styles.resetBtnText, { color: colors.text }]}>
+            Reset
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          onPress={handleSaveReading}
+          disabled={!reading}
+          activeOpacity={0.85}
+          style={[
+            styles.saveBtn,
+            {
+              backgroundColor: reading
+                ? colors.primary
+                : colors.surfaceElevated,
+            },
+          ]}
+        >
+          <SaveIcon
+            size={15}
+            color={reading ? colors.onPrimary : colors.textMuted}
+          />
+          <Text
+            style={[
+              styles.saveBtnText,
+              { color: reading ? colors.onPrimary : colors.textMuted },
+            ]}
+          >
+            Save to History
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* SPL Settings Slide-Up Sheet */}
       <SlideUpSheet
         visible={sheetOpen}
-        title="SPL & Microphone Calibration"
+        title="SPL Settings"
+        subtitle="WEIGHTING, BALLISTICS & CALIBRATION"
         onClose={() => setSheetOpen(false)}
+        scrollEnabled={!isSlidingOffset}
+        footer={
+          <TouchableOpacity
+            onPress={() => setSheetOpen(false)}
+            activeOpacity={0.85}
+            style={[styles.applyBtn, { backgroundColor: colors.primary }]}
+          >
+            <Text style={[styles.applyBtnText, { color: colors.onPrimary }]}>
+              Apply Settings
+            </Text>
+          </TouchableOpacity>
+        }
       >
-        <Text style={[styles.sheetLabel, { color: colors.textSecondary }]}>
-          Active Input Microphone
+        <Text style={[styles.sheetLabel, { color: colors.textMuted }]}>
+          FREQUENCY WEIGHTING
         </Text>
-        <View style={styles.wrapRow}>
-          {(routeInfo?.inputs ?? []).map(inp => {
-            const sel = inp.id === routeInfo?.selectedInputId;
-            return (
-              <TouchableOpacity
-                key={inp.id}
-                onPress={() => selectMicrophone(inp.id)}
-                style={[
-                  styles.sheetChip,
-                  {
-                    backgroundColor: sel ? colors.primary : colors.surfaceMuted,
-                    borderColor: sel ? colors.primary : colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.sheetChipText,
-                    { color: sel ? '#04120E' : colors.text },
-                  ]}
-                >
-                  {inp.name}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
+        <SegmentedControl<WeightingMode>
+          value={settings.weighting}
+          onChange={weighting => {
+            processorRef.current.resetStats();
+            setSettings(p => ({ ...p, weighting }));
+          }}
+          options={[
+            { value: 'A', label: 'DBA' },
+            { value: 'C', label: 'DBC' },
+            { value: 'Z', label: 'DBZ (FLAT)' },
+          ]}
+        />
+
+        <Text style={[styles.sheetLabel, { color: colors.textMuted }]}>
+          RESPONSE SPEED
+        </Text>
+        <SegmentedControl<SplResponseMode>
+          value={settings.response}
+          onChange={response => setSettings(p => ({ ...p, response }))}
+          options={[
+            { value: 'fast', label: 'FAST' },
+            { value: 'slow', label: 'SLOW' },
+            { value: 'impulse', label: 'IMPULSE' },
+          ]}
+        />
+
+        {/* Peak Hold Indicator Switch */}
+        <View
+          style={[
+            styles.switchCard,
+            {
+              backgroundColor: colors.surfaceElevated,
+              borderColor: colors.border,
+            },
+          ]}
+        >
+          <View style={styles.flexOne}>
+            <Text style={[styles.switchTitle, { color: colors.text }]}>
+              Peak Hold Indicator
+            </Text>
+            <Text style={[styles.switchSub, { color: colors.textMuted }]}>
+              Latch highest measured SPL until reset
+            </Text>
+          </View>
+          <Switch
+            value={settings.peakHoldEnabled}
+            onValueChange={peakHoldEnabled =>
+              setSettings(p => ({ ...p, peakHoldEnabled }))
+            }
+            trackColor={{
+              false: colors.surface,
+              true: colors.primary,
+            }}
+            thumbColor={colors.onPrimary}
+          />
         </View>
 
-        <Text style={[styles.sheetLabel, { color: colors.textSecondary }]}>
-          Calibration Offset for {routeInfo?.selectedInputName ?? 'Active Mic'} (dB)
-        </Text>
-        <View style={styles.stepperRow}>
-          {[-5, -0.5, 0.5, 5].map(step => (
-            <TouchableOpacity
-              key={`step-${step}`}
-              onPress={() => adjustOffsetBy(step)}
+        {/* Calibration Offset (-30.0 dB to +30.0 dB + -0.1 / +0.1 Fine-Step Buttons) */}
+        <View style={styles.calHeaderRow}>
+          <View style={styles.calTitleCluster}>
+            <Text
               style={[
-                styles.stepBtn,
+                styles.sheetLabel,
+                { color: colors.textMuted, marginTop: 0, marginBottom: 0 },
+              ]}
+            >
+              CALIBRATION OFFSET
+            </Text>
+            <View
+              style={[
+                styles.micChip,
                 {
-                  backgroundColor: colors.surfaceMuted,
+                  backgroundColor: colors.surfaceElevated,
                   borderColor: colors.border,
                 },
               ]}
             >
-              <Text style={[styles.stepBtnText, { color: colors.text }]}>
-                {step > 0 ? `+${step}` : `${step}`} dB
+              <Text
+                style={[styles.micChipText, { color: colors.textSecondary }]}
+                numberOfLines={1}
+              >
+                {routeInfo?.selectedInputName ?? 'Internal Mic'}
               </Text>
-            </TouchableOpacity>
-          ))}
+            </View>
+          </View>
+
+          <Text style={[styles.offsetBigVal, { color: colors.primary }]}>
+            {offsetValue >= 0 ? `+${offsetValue.toFixed(1)}` : offsetValue.toFixed(1)}{' '}
+            dB
+          </Text>
         </View>
 
-        <View style={styles.inputActionRow}>
-          <TextInput
-            value={offsetInput}
-            onChangeText={setOffsetInput}
-            keyboardType="numbers-and-punctuation"
+        <PrecisionSlider
+          min={-30}
+          max={30}
+          step={0.1}
+          value={sliderClampedVal}
+          onChange={commitOffsetValue}
+          onSlidingStateChange={setIsSlidingOffset}
+          leftLabel="-30.0 dB"
+          centerLabel="0.0 dB"
+          rightLabel="+30.0 dB"
+        />
+
+        <View style={styles.fineStepRow}>
+          <TouchableOpacity
+            onPress={() => adjustOffsetBy(-0.1)}
             style={[
-              styles.inputBox,
+              styles.fineStepBtn,
               {
-                color: colors.text,
-                backgroundColor: colors.surfaceMuted,
+                backgroundColor: colors.surfaceElevated,
+                borderColor: colors.borderStrong,
+              },
+            ]}
+          >
+            <Text style={[styles.fineStepText, { color: colors.text }]}>
+              -0.1 dB
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={() => commitOffsetValue(0)}
+            style={[
+              styles.fineStepBtn,
+              {
+                backgroundColor: colors.surfaceElevated,
                 borderColor: colors.border,
               },
             ]}
-          />
-          <TouchableOpacity
-            onPress={() => {
-              const val = Number(offsetInput);
-              if (Number.isFinite(val)) {
-                updateSplOffsetForActiveMic(val);
-                processorRef.current.resetStats();
-              }
-            }}
-            style={[styles.applyBtn, { backgroundColor: colors.primary }]}
           >
-            <Text style={styles.applyBtnText}>Save Offset</Text>
+            <Text
+              style={[styles.fineStepText, { color: colors.textSecondary }]}
+            >
+              0.0 dB
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={() => adjustOffsetBy(0.1)}
+            style={[
+              styles.fineStepBtn,
+              {
+                backgroundColor: colors.surfaceElevated,
+                borderColor: colors.borderStrong,
+              },
+            ]}
+          >
+            <Text style={[styles.fineStepText, { color: colors.text }]}>
+              +0.1 dB
+            </Text>
           </TouchableOpacity>
         </View>
 
-        <Text style={[styles.sheetLabel, { color: colors.textSecondary }]}>
-          Match External Calibrator / Reference Meter (dB SPL)
-        </Text>
-        <View style={styles.inputActionRow}>
+        {/* Reference External SPL Calibrator Match */}
+        <View style={styles.extCalRow}>
           <TextInput
             value={refSplInput}
             onChangeText={setRefSplInput}
@@ -598,86 +695,26 @@ export const SplScreen: React.FC = () => {
             placeholder="94.0"
             placeholderTextColor={colors.textMuted}
             style={[
-              styles.inputBox,
+              styles.extCalInput,
               {
                 color: colors.text,
-                backgroundColor: colors.surfaceMuted,
+                backgroundColor: colors.surfaceElevated,
                 borderColor: colors.border,
               },
             ]}
           />
           <TouchableOpacity
             onPress={handleMatchExternalMeter}
-            style={[styles.applyBtn, { backgroundColor: colors.accentBlue }]}
-          >
-            <Text style={styles.applyBtnText}>Calibrate Live</Text>
-          </TouchableOpacity>
-        </View>
-
-        <Text style={[styles.sheetLabel, { color: colors.textSecondary }]}>
-          Calibration File (.cal / .txt) & Peak Hold
-        </Text>
-        <View style={styles.wrapRow}>
-          <TouchableOpacity
-            onPress={async () => {
-              const res = await importCalibrationForActiveMic();
-              if (!res.ok && res.message !== 'Cancelled') {
-                Alert.alert('Calibration File', res.message);
-              }
-            }}
             style={[
-              styles.sheetChip,
+              styles.extCalBtn,
               {
-                backgroundColor: colors.surfaceMuted,
-                borderColor: colors.primary,
+                backgroundColor: colors.surfaceElevated,
+                borderColor: colors.borderStrong,
               },
             ]}
           >
-            <Text style={[styles.sheetChipText, { color: colors.primary }]}>
-              {activeMicCalibration?.calFileName
-                ? `File: ${activeMicCalibration.calFileName}`
-                : 'Import .cal / .txt'}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={() =>
-              setSettings(p => ({ ...p, peakHoldEnabled: !p.peakHoldEnabled }))
-            }
-            style={[
-              styles.sheetChip,
-              {
-                backgroundColor: settings.peakHoldEnabled
-                  ? colors.primary
-                  : colors.surfaceMuted,
-                borderColor: colors.border,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.sheetChipText,
-                {
-                  color: settings.peakHoldEnabled ? '#04120E' : colors.text,
-                },
-              ]}
-            >
-              Peak Hold: {settings.peakHoldEnabled ? 'On' : 'Off'}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={() => processorRef.current.clearPeak()}
-            style={[
-              styles.sheetChip,
-              {
-                backgroundColor: colors.surfaceMuted,
-                borderColor: colors.danger,
-              },
-            ]}
-          >
-            <Text style={[styles.sheetChipText, { color: colors.danger }]}>
-              Clear Peak
+            <Text style={[styles.extCalBtnText, { color: colors.text }]}>
+              Match Reference dB
             </Text>
           </TouchableOpacity>
         </View>
@@ -690,171 +727,250 @@ const styles = StyleSheet.create({
   screen: {
     flex: 1,
   },
-  content: {
-    padding: 14,
-    gap: 12,
-    paddingBottom: 28,
+  flexOne: {
+    flex: 1,
+  },
+  btPadding: {
+    paddingHorizontal: 16,
   },
   errorBox: {
-    borderRadius: 12,
-    borderWidth: 1,
-    padding: 12,
-  },
-  errorText: {
-    fontFamily: FONTS.medium,
-    fontSize: 12.5,
-  },
-  calBanner: {
-    borderRadius: 11,
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-  },
-  calBannerText: {
-    fontFamily: FONTS.medium,
-    fontSize: 11.5,
-    textAlign: 'center',
-  },
-  gaugeCard: {
-    borderRadius: 18,
-    borderWidth: 1,
-    paddingVertical: 14,
-    paddingHorizontal: 12,
-    alignItems: 'center',
-  },
-  quickPillsRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'center',
-    gap: 7,
-    marginTop: 14,
-  },
-  quickPill: {
-    borderRadius: 10,
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-  },
-  quickPillText: {
-    fontFamily: FONTS.semiBold,
-    fontSize: 12,
-  },
-  statsGrid: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  statBox: {
-    flex: 1,
-    borderRadius: 14,
-    borderWidth: 1,
-    paddingVertical: 10,
-    paddingHorizontal: 8,
-    alignItems: 'center',
-  },
-  statLabel: {
-    fontFamily: FONTS.semiBold,
-    fontSize: 10,
-    letterSpacing: 0.3,
-  },
-  statVal: {
-    fontFamily: FONTS.bold,
-    fontSize: 17,
-    marginTop: 2,
-  },
-  savedToast: {
-    borderRadius: 10,
-    borderWidth: 1,
-    paddingVertical: 7,
-    alignItems: 'center',
-  },
-  savedToastText: {
-    fontFamily: FONTS.semiBold,
-    fontSize: 12,
-  },
-  actionsRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  secondaryBtn: {
-    flex: 1,
-    borderRadius: 12,
-    borderWidth: 1,
-    paddingVertical: 11,
-    alignItems: 'center',
-  },
-  secondaryBtnText: {
-    fontFamily: FONTS.semiBold,
-    fontSize: 12,
-  },
-  primaryBtn: {
-    flex: 0.9,
-    borderRadius: 12,
-    paddingVertical: 11,
-    alignItems: 'center',
-  },
-  primaryBtnText: {
-    fontFamily: FONTS.bold,
-    fontSize: 12,
-    color: '#04120E',
-  },
-  sheetLabel: {
-    fontFamily: FONTS.semiBold,
-    fontSize: 12,
-    marginTop: 12,
-    marginBottom: 6,
-  },
-  wrapRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  sheetChip: {
-    borderRadius: 10,
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-  },
-  sheetChipText: {
-    fontFamily: FONTS.medium,
-    fontSize: 12,
-  },
-  stepperRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 8,
-  },
-  stepBtn: {
-    flex: 1,
-    borderRadius: 10,
-    borderWidth: 1,
-    paddingVertical: 7,
-    alignItems: 'center',
-  },
-  stepBtnText: {
-    fontFamily: FONTS.semiBold,
-    fontSize: 12,
-  },
-  inputActionRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  inputBox: {
-    flex: 1,
+    marginHorizontal: 16,
+    marginTop: 6,
     borderRadius: 10,
     borderWidth: 1,
     paddingHorizontal: 12,
     paddingVertical: 8,
+  },
+  errorText: {
     fontFamily: FONTS.medium,
+    fontSize: 11.5,
+  },
+  topPillsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    gap: 8,
+  },
+  modeConfigPill: {
+    minHeight: 40,
+    paddingHorizontal: 12,
+    borderRadius: 20,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  modeConfigText: {
+    fontFamily: FONTS.bold,
+    fontSize: 10.5,
+    letterSpacing: 0.6,
+    fontVariant: ['tabular-nums'],
+  },
+  levelBadge: {
+    minHeight: 32,
+    paddingHorizontal: 10,
+    borderRadius: 16,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  levelBadgeText: {
+    fontFamily: FONTS.bold,
+    fontSize: 9.5,
+    letterSpacing: 0.7,
+  },
+  gaugeCenterContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  savedNoticeText: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 12,
+    marginTop: 4,
+  },
+  metricsGrid: {
+    marginHorizontal: 16,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  metricsRow: {
+    flexDirection: 'row',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  metricsRowNoBorder: {
+    flexDirection: 'row',
+  },
+  metricCell: {
+    flex: 1,
+    paddingVertical: 14,
+    paddingHorizontal: 12,
+  },
+  metricCellLeft: {
+    paddingLeft: 4,
+    borderRightWidth: StyleSheet.hairlineWidth,
+  },
+  metricLabel: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 10,
+    letterSpacing: 1.0,
+  },
+  metricVal: {
+    fontFamily: FONTS.bold,
+    fontSize: 20,
+    marginTop: 3,
+    fontVariant: ['tabular-nums'],
+  },
+  bottomActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    gap: 12,
+  },
+  resetBtn: {
+    flex: 1,
+    minHeight: 48,
+    borderRadius: 24,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+  },
+  resetBtnText: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 13.5,
+  },
+  saveBtn: {
+    flex: 1.2,
+    minHeight: 48,
+    borderRadius: 24,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+  },
+  saveBtnText: {
+    fontFamily: FONTS.bold,
+    fontSize: 13.5,
+  },
+  sheetLabel: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 10,
+    letterSpacing: 1.0,
+    marginTop: 14,
+    marginBottom: 7,
+  },
+  switchCard: {
+    minHeight: 58,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginTop: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  switchTitle: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 13.5,
+  },
+  switchSub: {
+    fontFamily: FONTS.regular,
+    fontSize: 11.5,
+    marginTop: 1,
+  },
+  calHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 16,
+    marginBottom: 4,
+    gap: 8,
+  },
+  calTitleCluster: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  micChip: {
+    maxWidth: 130,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  micChipText: {
+    fontFamily: FONTS.medium,
+    fontSize: 10,
+  },
+  offsetBigVal: {
+    fontFamily: FONTS.bold,
+    fontSize: 17,
+    fontVariant: ['tabular-nums'],
+  },
+  fineStepRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+  },
+  fineStepBtn: {
+    flex: 1,
+    minHeight: 42,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  fineStepText: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 12,
+    fontVariant: ['tabular-nums'],
+  },
+  extCalRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+  },
+  extCalInput: {
+    width: 84,
+    minHeight: 42,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    textAlign: 'center',
+    fontFamily: FONTS.semiBold,
     fontSize: 13,
+    fontVariant: ['tabular-nums'],
+  },
+  extCalBtn: {
+    flex: 1,
+    minHeight: 42,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+  },
+  extCalBtnText: {
+    fontFamily: FONTS.semiBold,
+    fontSize: 12,
   },
   applyBtn: {
-    borderRadius: 10,
-    paddingHorizontal: 14,
+    minHeight: 48,
+    borderRadius: 24,
+    alignItems: 'center',
     justifyContent: 'center',
   },
   applyBtnText: {
     fontFamily: FONTS.bold,
-    fontSize: 12,
-    color: '#04120E',
+    fontSize: 14,
   },
 });

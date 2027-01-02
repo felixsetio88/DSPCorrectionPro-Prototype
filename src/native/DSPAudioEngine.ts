@@ -19,6 +19,7 @@ export interface SynchronizedMeasurementParams {
   sampleRate: number;
   preRollMs: number;
   postRollMs: number;
+  preserveSessionLatency?: boolean;
 }
 
 export interface SynchronizedMeasurementRawResult {
@@ -27,6 +28,11 @@ export interface SynchronizedMeasurementRawResult {
   preRollSamples: number;
   hardwareLatencyMs: number;
   clippedSamples: number;
+}
+
+export interface TimingSessionInfo {
+  sampleRate: number;
+  hardwareLatencyMs: number;
 }
 
 export interface PickedCalibrationFile {
@@ -69,6 +75,11 @@ interface NativeDSPAudioEngineSpec {
   runSynchronizedMeasurement(
     params: SynchronizedMeasurementParams,
   ): Promise<SynchronizedMeasurementRawResult>;
+  startTimingSession?(): Promise<TimingSessionInfo>;
+  runTimingMeasurementInSession?(
+    params: SynchronizedMeasurementParams,
+  ): Promise<SynchronizedMeasurementRawResult>;
+  stopTimingSession?(): Promise<boolean>;
   pickCalibrationFile(): Promise<PickedCalibrationFile>;
   exportPdfFile(params: {
     fileName: string;
@@ -100,6 +111,17 @@ let activeGeneratorOwner: string | null = null;
 let generatorRunningNatively = false;
 let engineOpChain: Promise<any> = Promise.resolve();
 
+// Continuous Time-Alignment Session state across Front (Step 3), Rear (Step 4), and Sub (Step 5)
+let timingSessionState: {
+  active: boolean;
+  sampleRate: number;
+  lockedHardwareLatencyMs: number | null;
+} = {
+  active: false,
+  sampleRate: 48000,
+  lockedHardwareLatencyMs: null,
+};
+
 function enqueueEngineOp<T>(fn: () => Promise<T>): Promise<T> {
   const next = engineOpChain.then(fn, fn);
   engineOpChain = next.catch(() => undefined);
@@ -124,7 +146,7 @@ export const DSPAudioEngine = {
   },
 
   /**
-   * Acquires exclusive live microphone capture for ownerId (e.g. 'setup-step2', 'rta', 'spl').
+   * Acquires exclusive live microphone capture for ownerId (e.g. 'setup-level', 'rta', 'spl').
    */
   async acquireLiveCapture(
     ownerId: string,
@@ -138,8 +160,17 @@ export const DSPAudioEngine = {
   },
 
   /**
+   * Owner-scoped alias for starting live microphone capture.
+   */
+  async startLiveCapture(
+    hopSize = 2048,
+    ownerId = 'default',
+  ): Promise<{ sampleRate: number; isUnprocessed: boolean }> {
+    return DSPAudioEngine.acquireLiveCapture(ownerId, hopSize);
+  },
+
+  /**
    * Releases live microphone capture ONLY if ownerId still owns the stream.
-   * Prevents late unmount/blur cleanup of a previous tab from killing a newly focused tab's capture!
    */
   async releaseLiveCapture(ownerId: string): Promise<boolean> {
     return enqueueEngineOp(async () => {
@@ -150,6 +181,13 @@ export const DSPAudioEngine = {
       activeCaptureOwner = null;
       return NativeEngine.stopLiveCapture();
     });
+  },
+
+  /**
+   * Owner-scoped alias for stopping live microphone capture.
+   */
+  async stopLiveCapture(ownerId = 'default'): Promise<boolean> {
+    return DSPAudioEngine.releaseLiveCapture(ownerId);
   },
 
   /**
@@ -185,7 +223,6 @@ export const DSPAudioEngine = {
           await NativeEngine.updateSignalGenerator(fullCfg);
           return true;
         } catch {
-          // Native generator stopped due to interruption; fall through to clean start
           generatorRunningNatively = false;
         }
       }
@@ -197,7 +234,18 @@ export const DSPAudioEngine = {
     });
   },
 
+  async startSignalGenerator(
+    config: SignalGeneratorConfig,
+    ownerId = 'default',
+  ): Promise<boolean> {
+    return DSPAudioEngine.setOwnedSignalGenerator(ownerId, config);
+  },
+
   async releaseSignalGenerator(ownerId: string): Promise<boolean> {
+    return DSPAudioEngine.setOwnedSignalGenerator(ownerId, null);
+  },
+
+  async stopSignalGenerator(ownerId = 'default'): Promise<boolean> {
     return DSPAudioEngine.setOwnedSignalGenerator(ownerId, null);
   },
 
@@ -205,6 +253,132 @@ export const DSPAudioEngine = {
     activeCaptureOwner = null;
     activeGeneratorOwner = null;
     generatorRunningNatively = false;
+    timingSessionState = {
+      active: false,
+      sampleRate: 48000,
+      lockedHardwareLatencyMs: null,
+    };
+  },
+
+  /**
+   * Starts or maintains a continuous acoustic Time-Alignment session across Steps 3, 4, and 5
+   * (Front, Rear, and Sub) so sample rate and session latency baseline stay locked across pairs.
+   */
+  async startTimingSession(): Promise<TimingSessionInfo> {
+    return enqueueEngineOp(async () => {
+      const eng = requireNativeEngine();
+      if (timingSessionState.active) {
+        return {
+          sampleRate: timingSessionState.sampleRate,
+          hardwareLatencyMs: timingSessionState.lockedHardwareLatencyMs ?? 0,
+        };
+      }
+
+      activeCaptureOwner = null;
+      activeGeneratorOwner = null;
+      generatorRunningNatively = false;
+
+      if (typeof eng.startTimingSession === 'function') {
+        const nativeInfo = await eng.startTimingSession();
+        timingSessionState = {
+          active: true,
+          sampleRate: nativeInfo.sampleRate || 48000,
+          lockedHardwareLatencyMs: nativeInfo.hardwareLatencyMs,
+        };
+        return nativeInfo;
+      }
+
+      const route = await eng.getAudioRouteInfo();
+      const sr = route?.sampleRate && route.sampleRate > 0 ? route.sampleRate : 48000;
+      const estLat =
+        (route?.hardwareInputLatencyMs ?? 0) + (route?.hardwareOutputLatencyMs ?? 0);
+      timingSessionState = {
+        active: true,
+        sampleRate: sr,
+        lockedHardwareLatencyMs: estLat > 0 ? estLat : null,
+      };
+      return {
+        sampleRate: sr,
+        hardwareLatencyMs: estLat,
+      };
+    });
+  },
+
+  isTimingSessionActive(): boolean {
+    return timingSessionState.active;
+  },
+
+  /**
+   * Runs a synchronized timing chirp/burst within the active Timing Session,
+   * preserving consistent session latency across Front, Rear, and Subwoofer steps.
+   */
+  async runTimingMeasurementInSession(
+    params: SynchronizedMeasurementParams,
+    options: { preserveSessionLatency?: boolean } = { preserveSessionLatency: true },
+  ): Promise<SynchronizedMeasurementRawResult> {
+    const preserve =
+      options.preserveSessionLatency ?? params.preserveSessionLatency ?? true;
+
+    return enqueueEngineOp(async () => {
+      const eng = requireNativeEngine();
+      activeCaptureOwner = null;
+      activeGeneratorOwner = null;
+      generatorRunningNatively = false;
+
+      const fullParams: SynchronizedMeasurementParams = {
+        ...params,
+        preserveSessionLatency: preserve,
+      };
+
+      let rawRes: SynchronizedMeasurementRawResult;
+      if (
+        timingSessionState.active &&
+        typeof eng.runTimingMeasurementInSession === 'function'
+      ) {
+        rawRes = await eng.runTimingMeasurementInSession(fullParams);
+      } else {
+        rawRes = await eng.runSynchronizedMeasurement(fullParams);
+      }
+
+      if (!timingSessionState.active) {
+        timingSessionState = {
+          active: true,
+          sampleRate: rawRes.sampleRate,
+          lockedHardwareLatencyMs: rawRes.hardwareLatencyMs,
+        };
+      } else if (timingSessionState.lockedHardwareLatencyMs === null) {
+        timingSessionState.lockedHardwareLatencyMs = rawRes.hardwareLatencyMs;
+        timingSessionState.sampleRate = rawRes.sampleRate;
+      }
+
+      if (preserve && timingSessionState.lockedHardwareLatencyMs !== null) {
+        return {
+          ...rawRes,
+          hardwareLatencyMs: timingSessionState.lockedHardwareLatencyMs,
+        };
+      }
+      return rawRes;
+    });
+  },
+
+  /**
+   * Tears down the continuous acoustic Time-Alignment session when leaving Timing steps,
+   * switching to Manual Distance mode, or blurring the Setup screen.
+   */
+  async stopTimingSession(): Promise<boolean> {
+    return enqueueEngineOp(async () => {
+      const wasActive = timingSessionState.active;
+      timingSessionState = {
+        active: false,
+        sampleRate: 48000,
+        lockedHardwareLatencyMs: null,
+      };
+      if (!NativeEngine) return false;
+      if (wasActive && typeof NativeEngine.stopTimingSession === 'function') {
+        return NativeEngine.stopTimingSession();
+      }
+      return wasActive;
+    });
   },
 
   async runSynchronizedMeasurement(
