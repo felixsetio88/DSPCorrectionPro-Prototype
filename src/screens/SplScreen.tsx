@@ -230,8 +230,22 @@ export const SplScreen: React.FC = () => {
     savedNoticeTimerRef.current = setTimeout(() => setSavedNotice(null), 2600);
   };
 
+  const SPL_OFFSET_LIMIT_DB = 45;
+
+  const clampSplOffset = (val: number) =>
+    Math.max(
+      -SPL_OFFSET_LIMIT_DB,
+      Math.min(SPL_OFFSET_LIMIT_DB, Number(val.toFixed(1))),
+    );
+
+  const handleOffsetDragPreview = (nextVal: number) => {
+    const clamped = clampSplOffset(nextVal);
+    latestOffsetRef.current = clamped;
+    setOffsetValue(clamped);
+  };
+
   const commitOffsetValue = async (nextVal: number) => {
-    const clamped = Math.max(-30, Math.min(30, Number(nextVal.toFixed(1))));
+    const clamped = clampSplOffset(nextVal);
     latestOffsetRef.current = clamped;
     setOffsetValue(clamped);
     await updateSplOffsetForActiveMic(clamped);
@@ -264,11 +278,7 @@ export const SplScreen: React.FC = () => {
     const unoffsetSpl =
       reading.weightedDbfs + NOMINAL_DBFS_TO_SPL_OFFSET_DB - cal1kDeviation;
     const requiredOffset = Number((targetSpl - unoffsetSpl).toFixed(1));
-    const clamped = Math.max(-60, Math.min(60, requiredOffset));
-    latestOffsetRef.current = clamped;
-    setOffsetValue(clamped);
-    await updateSplOffsetForActiveMic(clamped);
-    processorRef.current.resetStats();
+    await commitOffsetValue(requiredOffset);
   };
 
   const isLive = Boolean(reading && !captureError);
@@ -300,14 +310,14 @@ export const SplScreen: React.FC = () => {
   )} DB`;
   const topModePillText = `${weightingUnit.toUpperCase()} · ${settings.response.toUpperCase()} · ${formattedOffsetStr}`;
 
-  const sliderClampedVal = Math.max(-30, Math.min(30, offsetValue));
+  const sliderClampedVal = clampSplOffset(offsetValue);
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg }]}>
       <TopHeader title="SPL Meter" />
 
       <View style={styles.btPadding}>
-        <BluetoothNoticeBanner />
+        <BluetoothNoticeBanner inputOnly />
       </View>
 
       {captureError ? (
@@ -626,15 +636,16 @@ export const SplScreen: React.FC = () => {
         </View>
 
         <PrecisionSlider
-          min={-30}
-          max={30}
+          min={-SPL_OFFSET_LIMIT_DB}
+          max={SPL_OFFSET_LIMIT_DB}
           step={0.1}
           value={sliderClampedVal}
-          onChange={commitOffsetValue}
+          onChange={handleOffsetDragPreview}
+          onChangeComplete={commitOffsetValue}
           onSlidingStateChange={setIsSlidingOffset}
-          leftLabel="-30.0 dB"
+          leftLabel="-45.0 dB"
           centerLabel="0.0 dB"
-          rightLabel="+30.0 dB"
+          rightLabel="+45.0 dB"
         />
 
         <View style={styles.fineStepRow}>

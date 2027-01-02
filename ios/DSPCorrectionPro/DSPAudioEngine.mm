@@ -5,6 +5,7 @@
 #import <React/RCTUtils.h>
 #include <atomic>
 #include <cmath>
+#include <memory>
 #include <mutex>
 #include <vector>
 #include <algorithm>
@@ -95,6 +96,34 @@ bool extractChannelZeroFloat(AVAudioPCMBuffer *buffer, std::vector<float> &tempO
   return false;
 }
 
+/**
+ * Lock-free-progress capture slot attached to the persistent full-duplex Timing Session input tap.
+ */
+struct TimingCaptureSlot {
+  std::vector<float> recorded;
+  std::atomic<int> writePos{0};
+  std::atomic<int> preRollFrames{0};
+  std::atomic<int> targetTotalFrames{0};
+  std::atomic<int> clippedCount{0};
+  std::atomic<bool> preRollSignaled{false};
+  std::atomic<bool> doneSignaled{false};
+  std::atomic<bool> aborted{false};
+  dispatch_semaphore_t preRollSem;
+  dispatch_semaphore_t doneSem;
+
+  explicit TimingCaptureSlot(int capacity, int preRoll, int initialTarget)
+      : recorded(capacity, 0.0f),
+        writePos(0),
+        preRollFrames(preRoll),
+        targetTotalFrames(initialTarget),
+        clippedCount(0),
+        preRollSignaled(false),
+        doneSignaled(false),
+        aborted(false),
+        preRollSem(dispatch_semaphore_create(0)),
+        doneSem(dispatch_semaphore_create(0)) {}
+};
+
 } // namespace
 
 @interface DSPAudioEngine () <UIDocumentPickerDelegate>
@@ -105,6 +134,12 @@ bool extractChannelZeroFloat(AVAudioPCMBuffer *buffer, std::vector<float> &tempO
   NSString *_preferredInputUid;
   std::mutex _engineMutex;
   std::mutex _captureAccumMutex;
+
+  // Tracks active AVAudioSession configuration to avoid redundant setCategory/setActive collisions
+  // when starting generator alongside live capture.
+  BOOL _sessionConfigured;
+  BOOL _configuredAllowHfp;
+  NSString *_configuredInputUid;
 
   // Live capture engine
   AVAudioEngine *_captureEngine;
@@ -120,6 +155,16 @@ bool extractChannelZeroFloat(AVAudioPCMBuffer *buffer, std::vector<float> &tempO
   std::atomic<double> _genFreqHz;
   std::atomic<double> _genVolume;
   std::atomic<int> _genChannel; // 0 = stereo, 1 = left, 2 = right
+
+  // Persistent continuous full-duplex Timing Session (Steps 3, 4, 5: Front, Rear, Sub)
+  AVAudioEngine *_timingEngine;
+  AVAudioPlayerNode *_timingPlayer;
+  AVAudioFormat *_timingStereoFormat;
+  std::atomic<bool> _timingSessionActive;
+  int _timingSampleRate;
+  double _timingHardwareLatencyMs;
+  std::mutex _timingSlotMutex;
+  std::shared_ptr<TimingCaptureSlot> _activeTimingSlot;
 
   // Measurement lock
   std::atomic<bool> _isMeasuring;
@@ -140,7 +185,13 @@ RCT_EXPORT_MODULE(DSPAudioEngine);
     _hasListeners.store(false);
     _isCapturing.store(false);
     _isGenerating.store(false);
+    _timingSessionActive.store(false);
     _isMeasuring.store(false);
+    _sessionConfigured = NO;
+    _configuredAllowHfp = NO;
+    _configuredInputUid = nil;
+    _timingSampleRate = 48000;
+    _timingHardwareLatencyMs = 0.0;
     _targetHopSize = 2048;
     _genType.store(0);
     _genFreqHz.store(1000.0);
@@ -170,6 +221,7 @@ RCT_EXPORT_MODULE(DSPAudioEngine);
 
 - (void)dealloc {
   [[NSNotificationCenter defaultCenter] removeObserver:self];
+  [self stopTimingSessionInternal];
   [self stopLiveCaptureInternal];
   [self stopGeneratorInternal];
 }
@@ -198,9 +250,14 @@ RCT_EXPORT_MODULE(DSPAudioEngine);
   AVAudioSessionInterruptionType type = (AVAudioSessionInterruptionType)[typeNum unsignedIntegerValue];
 
   if (type == AVAudioSessionInterruptionTypeBegan) {
-    BOOL wasActive = _isCapturing.load() || _isGenerating.load();
+    BOOL wasActive = _isCapturing.load() || _isGenerating.load() || _timingSessionActive.load();
+    [self stopTimingSessionInternal];
     [self stopLiveCaptureInternal];
     [self stopGeneratorInternal];
+    {
+      std::lock_guard<std::mutex> lock(_engineMutex);
+      _sessionConfigured = NO;
+    }
     if (wasActive && _hasListeners.load()) {
       [self sendEventWithName:@"onAudioError"
                          body:@{ @"message": @"Audio interrupted by iOS system or call. Tap or re-focus to resume." }];
@@ -213,8 +270,13 @@ RCT_EXPORT_MODULE(DSPAudioEngine);
 }
 
 - (void)handleMediaServicesReset:(NSNotification *)notification {
+  [self stopTimingSessionInternal];
   [self stopLiveCaptureInternal];
   [self stopGeneratorInternal];
+  {
+    std::lock_guard<std::mutex> lock(_engineMutex);
+    _sessionConfigured = NO;
+  }
   if (_hasListeners.load()) {
     [self sendEventWithName:@"onAudioError"
                        body:@{ @"message": @"iOS audio media services were reset. Stream paused." }];
@@ -223,10 +285,15 @@ RCT_EXPORT_MODULE(DSPAudioEngine);
 }
 
 - (void)handleAppDidEnterBackground:(NSNotification *)notification {
-  BOOL wasActive = _isCapturing.load() || _isGenerating.load();
+  BOOL wasActive = _isCapturing.load() || _isGenerating.load() || _timingSessionActive.load();
   if (wasActive) {
+    [self stopTimingSessionInternal];
     [self stopLiveCaptureInternal];
     [self stopGeneratorInternal];
+    {
+      std::lock_guard<std::mutex> lock(_engineMutex);
+      _sessionConfigured = NO;
+    }
     if (_hasListeners.load()) {
       [self sendEventWithName:@"onAudioError"
                          body:@{ @"message": @"Audio capture paused while app was in background." }];
@@ -237,27 +304,29 @@ RCT_EXPORT_MODULE(DSPAudioEngine);
 #pragma mark - Audio Session Setup (Measurement Mode)
 
 - (BOOL)isAnyAudioStreamActive {
-  return _isCapturing.load() || _isGenerating.load() || _isMeasuring.load();
+  return _isCapturing.load() || _isGenerating.load() || _timingSessionActive.load() || _isMeasuring.load();
 }
 
-- (BOOL)configureMeasurementAudioSession:(NSError **)outError {
-  AVAudioSession *session = [AVAudioSession sharedInstance];
-  AVAudioSessionCategoryOptions options =
-      AVAudioSessionCategoryOptionDefaultToSpeaker |
-      AVAudioSessionCategoryOptionAllowBluetooth |
-      AVAudioSessionCategoryOptionAllowBluetoothA2DP;
-
-  // AVAudioSessionModeMeasurement disables iOS AGC, voice EQ, and low-frequency HPF
-  if (![session setCategory:AVAudioSessionCategoryPlayAndRecord
-                       mode:AVAudioSessionModeMeasurement
-                    options:options
-                      error:outError]) {
+/**
+ * Only enable AVAudioSessionCategoryOptionAllowBluetooth (Hands-Free Profile / narrowband SCO)
+ * when the user has explicitly selected a Bluetooth HFP/LE microphone. Otherwise keep car head units
+ * on full-bandwidth stereo A2DP / wired / USB!
+ */
+- (BOOL)shouldEnableBluetoothHfpInput {
+  if (_preferredInputUid == nil || _preferredInputUid.length == 0) {
     return NO;
   }
+  AVAudioSession *session = [AVAudioSession sharedInstance];
+  for (AVAudioSessionPortDescription *port in session.availableInputs) {
+    if ([port.UID isEqualToString:_preferredInputUid]) {
+      return [port.portType isEqualToString:AVAudioSessionPortBluetoothHFP] ||
+             [port.portType isEqualToString:AVAudioSessionPortBluetoothLE];
+    }
+  }
+  return NO;
+}
 
-  [session setPreferredSampleRate:48000.0 error:nil];
-  [session setPreferredIOBufferDuration:0.0053 error:nil]; // ~256 frames @ 48 kHz
-
+- (void)applyPreferredInputOnSession:(AVAudioSession *)session {
   if (_preferredInputUid != nil) {
     for (AVAudioSessionPortDescription *port in session.availableInputs) {
       if ([port.UID isEqualToString:_preferredInputUid]) {
@@ -268,8 +337,63 @@ RCT_EXPORT_MODULE(DSPAudioEngine);
   } else {
     [session setPreferredInput:nil error:nil];
   }
+}
 
-  return [session setActive:YES error:outError];
+/**
+ * Must be called while holding _engineMutex (or on exclusive measurement startup).
+ * Skips redundant setCategory:/setActive: calls if an audio engine stream is already active
+ * with compatible category options, preventing dual-AVAudioEngine tap stalls on iOS/USB audio.
+ */
+- (BOOL)ensureMeasurementAudioSessionLocked:(NSError **)outError {
+  AVAudioSession *session = [AVAudioSession sharedInstance];
+  BOOL wantHfp = [self shouldEnableBluetoothHfpInput];
+  BOOL otherStreamRunning =
+      (_isCapturing.load() && _captureEngine != nil && _captureEngine.isRunning) ||
+      (_isGenerating.load() && _generatorEngine != nil && _generatorEngine.isRunning) ||
+      (_timingSessionActive.load() && _timingEngine != nil && _timingEngine.isRunning);
+
+  BOOL sameInputUid =
+      (_preferredInputUid == nil && _configuredInputUid == nil) ||
+      (_preferredInputUid != nil && _configuredInputUid != nil &&
+       [_preferredInputUid isEqualToString:_configuredInputUid]);
+
+  if (_sessionConfigured && otherStreamRunning && (_configuredAllowHfp == wantHfp)) {
+    if (!sameInputUid) {
+      [self applyPreferredInputOnSession:session];
+      _configuredInputUid = [_preferredInputUid copy];
+    }
+    return YES;
+  }
+
+  AVAudioSessionCategoryOptions options =
+      AVAudioSessionCategoryOptionDefaultToSpeaker |
+      AVAudioSessionCategoryOptionAllowBluetoothA2DP;
+  if (wantHfp) {
+    options |= AVAudioSessionCategoryOptionAllowBluetooth;
+  }
+
+  // AVAudioSessionModeMeasurement disables iOS AGC, voice EQ, and low-frequency HPF
+  if (![session setCategory:AVAudioSessionCategoryPlayAndRecord
+                       mode:AVAudioSessionModeMeasurement
+                    options:options
+                      error:outError]) {
+    _sessionConfigured = NO;
+    return NO;
+  }
+
+  [session setPreferredSampleRate:48000.0 error:nil];
+  [session setPreferredIOBufferDuration:0.0053 error:nil]; // ~256 frames @ 48 kHz
+  [self applyPreferredInputOnSession:session];
+
+  if (![session setActive:YES error:outError]) {
+    _sessionConfigured = NO;
+    return NO;
+  }
+
+  _sessionConfigured = YES;
+  _configuredAllowHfp = wantHfp;
+  _configuredInputUid = [_preferredInputUid copy];
+  return YES;
 }
 
 #pragma mark - Permissions & Routing
@@ -292,19 +416,25 @@ RCT_EXPORT_METHOD(selectInputDevice:(NSString *)deviceId
                   rejecter:(RCTPromiseRejectBlock)reject) {
   AVAudioSession *session = [AVAudioSession sharedInstance];
 
-  if (deviceId == nil || deviceId.length == 0 || [deviceId isEqualToString:@"default"]) {
-    _preferredInputUid = nil;
-    if ([self isAnyAudioStreamActive]) {
-      [session setPreferredInput:nil error:nil];
+  {
+    std::lock_guard<std::mutex> lock(_engineMutex);
+    if (deviceId == nil || deviceId.length == 0 || [deviceId isEqualToString:@"default"]) {
+      _preferredInputUid = nil;
+    } else {
+      _preferredInputUid = [deviceId copy];
     }
-  } else {
-    _preferredInputUid = [deviceId copy];
+
+    BOOL wantHfp = [self shouldEnableBluetoothHfpInput];
+    if (wantHfp != _configuredAllowHfp) {
+      _sessionConfigured = NO;
+    }
+
     if ([self isAnyAudioStreamActive]) {
-      for (AVAudioSessionPortDescription *port in session.availableInputs) {
-        if ([port.UID isEqualToString:deviceId]) {
-          [session setPreferredInput:port error:nil];
-          break;
-        }
+      if (!_sessionConfigured) {
+        [self ensureMeasurementAudioSessionLocked:nil];
+      } else {
+        [self applyPreferredInputOnSession:session];
+        _configuredInputUid = [_preferredInputUid copy];
       }
     }
   }
@@ -409,13 +539,14 @@ RCT_EXPORT_METHOD(startLiveCapture:(int)hopSize
     return;
   }
 
+  [self stopTimingSessionInternal];
   [self stopLiveCaptureInternal];
 
   @try {
     std::lock_guard<std::mutex> lock(_engineMutex);
 
     NSError *err = nil;
-    if (![self configureMeasurementAudioSession:&err]) {
+    if (![self ensureMeasurementAudioSessionLocked:&err]) {
       reject(@"AUDIO_SESSION_ERROR", err.localizedDescription ?: @"Failed to configure AVAudioSession", err);
       return;
     }
@@ -577,6 +708,7 @@ RCT_EXPORT_METHOD(startSignalGenerator:(NSDictionary *)config
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject) {
   [self applyGeneratorConfig:config];
+  [self stopTimingSessionInternal];
   std::lock_guard<std::mutex> lock(_engineMutex);
 
   if (_isGenerating.load() && _generatorEngine != nil && _generatorEngine.isRunning) {
@@ -586,7 +718,7 @@ RCT_EXPORT_METHOD(startSignalGenerator:(NSDictionary *)config
 
   @try {
     NSError *err = nil;
-    if (![self configureMeasurementAudioSession:&err]) {
+    if (![self ensureMeasurementAudioSessionLocked:&err]) {
       reject(@"AUDIO_SESSION_ERROR", err.localizedDescription ?: @"Audio session failed", err);
       return;
     }
@@ -708,7 +840,348 @@ RCT_EXPORT_METHOD(stopSignalGenerator:(RCTPromiseResolveBlock)resolve
   }
 }
 
-#pragma mark - Synchronized Full-Duplex Acoustic Measurement
+#pragma mark - Persistent Continuous Full-Duplex Timing Session (Steps 3, 4, 5)
+
+- (BOOL)startTimingSessionLocked:(NSError **)outError
+                      failReason:(NSString **)outReason {
+  if (_timingSessionActive.load() && _timingEngine != nil && _timingEngine.isRunning && _timingPlayer != nil) {
+    return YES;
+  }
+
+  [self teardownTimingEngineLocked];
+
+  if (![self ensureMeasurementAudioSessionLocked:outError]) {
+    if (outReason) *outReason = (*outError).localizedDescription ?: @"Failed to activate measurement AVAudioSession.";
+    return NO;
+  }
+
+  AVAudioEngine *engine = [[AVAudioEngine alloc] init];
+  AVAudioPlayerNode *player = [[AVAudioPlayerNode alloc] init];
+  [engine attachNode:player];
+
+  AVAudioInputNode *inputNode = engine.inputNode;
+  AVAudioFormat *hwFormat = [inputNode inputFormatForBus:0];
+  AVAudioFormat *tapFormat = [inputNode outputFormatForBus:0];
+  if (!hwFormat || hwFormat.sampleRate <= 0 || hwFormat.channelCount == 0 ||
+      !tapFormat || tapFormat.sampleRate <= 0 || tapFormat.channelCount == 0) {
+    if (outReason) *outReason = @"Hardware audio input is unavailable or has 0 channels.";
+    return NO;
+  }
+
+  double sr = tapFormat.sampleRate;
+  int actualRate = (int)std::round(sr);
+  AVAudioFormat *stereoFmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:sr channels:2];
+  [engine connect:player to:engine.mainMixerNode format:stereoFmt];
+
+  __weak DSPAudioEngine *weakSelf = self;
+  [inputNode installTapOnBus:0
+                  bufferSize:512
+                      format:nil
+                       block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+    DSPAudioEngine *strongSelf = weakSelf;
+    if (!strongSelf || !strongSelf->_timingSessionActive.load(std::memory_order_acquire)) return;
+
+    std::shared_ptr<TimingCaptureSlot> slot;
+    {
+      std::lock_guard<std::mutex> slotLock(strongSelf->_timingSlotMutex);
+      slot = strongSelf->_activeTimingSlot;
+    }
+    if (!slot || slot->aborted.load(std::memory_order_relaxed)) return;
+
+    std::vector<float> monoChunk;
+    if (!extractChannelZeroFloat(buffer, monoChunk) || monoChunk.empty()) return;
+
+    int n = (int)monoChunk.size();
+    int localClipped = 0;
+    for (int i = 0; i < n; i++) {
+      if (std::fabs(monoChunk[i]) >= 0.999f) localClipped++;
+    }
+    if (localClipped > 0) {
+      slot->clippedCount.fetch_add(localClipped, std::memory_order_relaxed);
+    }
+
+    int curPos = slot->writePos.load(std::memory_order_relaxed);
+    int cap = (int)slot->recorded.size();
+    int toCopy = std::max(0, std::min(n, cap - curPos));
+    if (toCopy > 0) {
+      memcpy(slot->recorded.data() + curPos, monoChunk.data(), toCopy * sizeof(float));
+      curPos += toCopy;
+      slot->writePos.store(curPos, std::memory_order_release);
+    }
+
+    int preRollTarget = slot->preRollFrames.load(std::memory_order_relaxed);
+    if (curPos >= preRollTarget && !slot->preRollSignaled.exchange(true)) {
+      dispatch_semaphore_signal(slot->preRollSem);
+    }
+
+    int totalTarget = slot->targetTotalFrames.load(std::memory_order_acquire);
+    if (slot->preRollSignaled.load(std::memory_order_relaxed) &&
+        curPos >= totalTarget &&
+        !slot->doneSignaled.exchange(true)) {
+      dispatch_semaphore_signal(slot->doneSem);
+    }
+  }];
+
+  _timingEngine = engine;
+  _timingPlayer = player;
+  _timingStereoFormat = stereoFmt;
+  _timingSampleRate = actualRate;
+  _timingSessionActive.store(true, std::memory_order_release);
+
+  [engine prepare];
+  if (![engine startAndReturnError:outError]) {
+    _timingSessionActive.store(false, std::memory_order_release);
+    [inputNode removeTapOnBus:0];
+    _timingEngine = nil;
+    _timingPlayer = nil;
+    _timingStereoFormat = nil;
+    if (outReason) *outReason = (*outError).localizedDescription ?: @"Failed to start full-duplex Timing AVAudioEngine.";
+    return NO;
+  }
+
+  // Keep player node warm in play state so scheduled stimulus buffers emit immediately without cold-start drift
+  [player play];
+
+  AVAudioSession *sess = [AVAudioSession sharedInstance];
+  _timingHardwareLatencyMs = (sess.inputLatency + sess.outputLatency + sess.IOBufferDuration) * 1000.0;
+  return YES;
+}
+
+- (void)teardownTimingEngineLocked {
+  _timingSessionActive.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> slotLock(_timingSlotMutex);
+    if (_activeTimingSlot) {
+      _activeTimingSlot->aborted.store(true);
+      if (!_activeTimingSlot->preRollSignaled.exchange(true)) {
+        dispatch_semaphore_signal(_activeTimingSlot->preRollSem);
+      }
+      if (!_activeTimingSlot->doneSignaled.exchange(true)) {
+        dispatch_semaphore_signal(_activeTimingSlot->doneSem);
+      }
+      _activeTimingSlot.reset();
+    }
+  }
+  if (_timingEngine != nil) {
+    @try {
+      if (_timingPlayer != nil) [_timingPlayer stop];
+      [_timingEngine.inputNode removeTapOnBus:0];
+      [_timingEngine stop];
+    } @catch (NSException *_) {}
+  }
+  _timingPlayer = nil;
+  _timingEngine = nil;
+  _timingStereoFormat = nil;
+}
+
+- (void)stopTimingSessionInternal {
+  std::lock_guard<std::mutex> lock(_engineMutex);
+  [self teardownTimingEngineLocked];
+}
+
+RCT_EXPORT_METHOD(startTimingSession:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject) {
+  if ([AVAudioSession sharedInstance].recordPermission != AVAudioSessionRecordPermissionGranted) {
+    reject(@"PERMISSION_DENIED", @"Microphone permission is required for acoustic timing session.", nil);
+    return;
+  }
+  if (_isMeasuring.load()) {
+    reject(@"MEASUREMENT_IN_PROGRESS", @"Another measurement is currently active.", nil);
+    return;
+  }
+
+  [self stopLiveCaptureInternal];
+  [self stopGeneratorInternal];
+
+  @try {
+    std::lock_guard<std::mutex> lock(_engineMutex);
+    NSError *err = nil;
+    NSString *reason = nil;
+    if (![self startTimingSessionLocked:&err failReason:&reason]) {
+      reject(@"TIMING_SESSION_ERROR", reason ?: @"Unable to start timing session.", err);
+      return;
+    }
+
+    resolve(@{
+      @"sampleRate": @(_timingSampleRate),
+      @"hardwareLatencyMs": @(_timingHardwareLatencyMs)
+    });
+  } @catch (NSException *ex) {
+    [self stopTimingSessionInternal];
+    reject(@"TIMING_SESSION_EXCEPTION", ex.reason ?: @"Exception starting timing session", nil);
+  }
+}
+
+RCT_EXPORT_METHOD(runTimingMeasurementInSession:(NSDictionary *)params
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject) {
+  if ([AVAudioSession sharedInstance].recordPermission != AVAudioSessionRecordPermissionGranted) {
+    reject(@"PERMISSION_DENIED", @"Microphone permission is required for acoustic measurement.", nil);
+    return;
+  }
+
+  bool expected = false;
+  if (!_isMeasuring.compare_exchange_strong(expected, true)) {
+    reject(@"MEASUREMENT_IN_PROGRESS", @"Another measurement is already active.", nil);
+    return;
+  }
+
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+    @try {
+      AVAudioPlayerNode *player = nil;
+      AVAudioFormat *stereoFmt = nil;
+      int actualRate = 48000;
+      double sessionLatencyMs = 0.0;
+
+      {
+        std::lock_guard<std::mutex> lock(self->_engineMutex);
+        NSError *err = nil;
+        NSString *reason = nil;
+        if (![self startTimingSessionLocked:&err failReason:&reason]) {
+          self->_isMeasuring.store(false);
+          reject(@"TIMING_SESSION_ERROR", reason ?: @"Timing session unavailable.", err);
+          return;
+        }
+        player = self->_timingPlayer;
+        stereoFmt = self->_timingStereoFormat;
+        actualRate = self->_timingSampleRate;
+        sessionLatencyMs = self->_timingHardwareLatencyMs;
+      }
+
+      NSString *leftB64 = params[@"stimulusLeftBase64"];
+      NSString *rightB64 = params[@"stimulusRightBase64"] ?: leftB64;
+      if (!leftB64 || leftB64.length == 0) {
+        self->_isMeasuring.store(false);
+        reject(@"INVALID_STIMULUS", @"Missing stimulusLeftBase64.", nil);
+        return;
+      }
+
+      int preRollMs = params[@"preRollMs"] ? [params[@"preRollMs"] intValue] : 240;
+      int postRollMs = params[@"postRollMs"] ? [params[@"postRollMs"] intValue] : 360;
+      int requestedRate = params[@"sampleRate"] ? [params[@"sampleRate"] intValue] : actualRate;
+      if (requestedRate <= 0) requestedRate = actualRate;
+
+      NSData *leftData = [[NSData alloc] initWithBase64EncodedString:leftB64
+                                                             options:NSDataBase64DecodingIgnoreUnknownCharacters];
+      NSData *rightData = [[NSData alloc] initWithBase64EncodedString:rightB64
+                                                              options:NSDataBase64DecodingIgnoreUnknownCharacters];
+      int rawStimFrames = (int)std::min(leftData.length / sizeof(float), rightData.length / sizeof(float));
+      if (!leftData || !rightData || rawStimFrames <= 0) {
+        self->_isMeasuring.store(false);
+        reject(@"INVALID_STIMULUS", @"Stimulus buffer is empty or invalid Base64.", nil);
+        return;
+      }
+
+      std::vector<float> leftVec = resampleFloatBuffer(
+          (const float *)leftData.bytes, rawStimFrames, requestedRate, actualRate);
+      std::vector<float> rightVec = resampleFloatBuffer(
+          (const float *)rightData.bytes, rawStimFrames, requestedRate, actualRate);
+      int stimFrames = (int)std::min(leftVec.size(), rightVec.size());
+
+      double sr = (double)actualRate;
+      int preRollFrames = std::max(512, (int)((sr * preRollMs) / 1000.0));
+      int postRollFrames = std::max(512, (int)((sr * postRollMs) / 1000.0));
+      int maxCapacityFrames = preRollFrames + stimFrames + postRollFrames + actualRate;
+
+      AVAudioPCMBuffer *playBuffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:stereoFmt
+                                                                   frameCapacity:(AVAudioFrameCount)stimFrames];
+      playBuffer.frameLength = (AVAudioFrameCount)stimFrames;
+      memcpy(playBuffer.floatChannelData[0], leftVec.data(), stimFrames * sizeof(float));
+      memcpy(playBuffer.floatChannelData[1], rightVec.data(), stimFrames * sizeof(float));
+
+      auto slot = std::make_shared<TimingCaptureSlot>(
+          maxCapacityFrames, preRollFrames, preRollFrames + stimFrames + postRollFrames);
+      {
+        std::lock_guard<std::mutex> slotLock(self->_timingSlotMutex);
+        self->_activeTimingSlot = slot;
+      }
+
+      // 1. Capture pre-roll ambient noise floor on the already-running continuous input stream
+      double preRollTimeoutSec = ((double)preRollFrames / sr) + 2.0;
+      long preWait = dispatch_semaphore_wait(
+          slot->preRollSem,
+          dispatch_time(DISPATCH_TIME_NOW, (int64_t)(preRollTimeoutSec * NSEC_PER_SEC)));
+      if (preWait != 0 || slot->aborted.load()) {
+        {
+          std::lock_guard<std::mutex> slotLock(self->_timingSlotMutex);
+          if (self->_activeTimingSlot == slot) self->_activeTimingSlot.reset();
+        }
+        self->_isMeasuring.store(false);
+        reject(@"CAPTURE_TIMEOUT", @"Timed out or interrupted during timing session pre-roll.", nil);
+        return;
+      }
+
+      // 2. Schedule stimulus onto the active continuous AVAudioPlayerNode without restarting engine
+      int actualPreRoll = slot->writePos.load(std::memory_order_acquire);
+      int finalTargetFrames = std::min(maxCapacityFrames, actualPreRoll + stimFrames + postRollFrames);
+      slot->targetTotalFrames.store(finalTargetFrames, std::memory_order_release);
+
+      {
+        std::lock_guard<std::mutex> lock(self->_engineMutex);
+        if (!self->_timingSessionActive.load() || self->_timingPlayer == nil) {
+          self->_isMeasuring.store(false);
+          reject(@"TIMING_SESSION_INTERRUPTED", @"Timing session was stopped during measurement.", nil);
+          return;
+        }
+        if (!player.isPlaying) {
+          [player play];
+        }
+        [player scheduleBuffer:playBuffer
+                        atTime:nil
+                       options:AVAudioPlayerNodeBufferInterrupts
+             completionHandler:nil];
+      }
+
+      // 3. Wait for full stimulus + post-roll capture while keeping engine running
+      double playTimeoutSec = ((double)(stimFrames + postRollFrames) / sr) + 3.5;
+      dispatch_semaphore_wait(
+          slot->doneSem,
+          dispatch_time(DISPATCH_TIME_NOW, (int64_t)(playTimeoutSec * NSEC_PER_SEC)));
+
+      {
+        std::lock_guard<std::mutex> slotLock(self->_timingSlotMutex);
+        if (self->_activeTimingSlot == slot) {
+          self->_activeTimingSlot.reset();
+        }
+      }
+
+      if (slot->aborted.load()) {
+        self->_isMeasuring.store(false);
+        reject(@"TIMING_SESSION_INTERRUPTED", @"Timing session interrupted before completion.", nil);
+        return;
+      }
+
+      int totalCaptured = std::min(finalTargetFrames, slot->writePos.load(std::memory_order_acquire));
+      NSData *recData = [NSData dataWithBytes:slot->recorded.data()
+                                       length:totalCaptured * sizeof(float)];
+      NSString *recB64 = [recData base64EncodedStringWithOptions:0];
+
+      self->_isMeasuring.store(false);
+      resolve(@{
+        @"recordedBase64": recB64,
+        @"sampleRate": @(actualRate),
+        @"preRollSamples": @(actualPreRoll),
+        @"hardwareLatencyMs": @(sessionLatencyMs),
+        @"clippedSamples": @(slot->clippedCount.load())
+      });
+    } @catch (NSException *ex) {
+      {
+        std::lock_guard<std::mutex> slotLock(self->_timingSlotMutex);
+        self->_activeTimingSlot.reset();
+      }
+      self->_isMeasuring.store(false);
+      reject(@"MEASUREMENT_EXCEPTION", ex.reason ?: @"Exception during session timing measurement", nil);
+    }
+  });
+}
+
+RCT_EXPORT_METHOD(stopTimingSession:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject) {
+  [self stopTimingSessionInternal];
+  resolve(@YES);
+}
+
+#pragma mark - Standalone Synchronized Full-Duplex Acoustic Measurement (Sweeps)
 
 RCT_EXPORT_METHOD(runSynchronizedMeasurement:(NSDictionary *)params
                   resolver:(RCTPromiseResolveBlock)resolve
@@ -724,6 +1197,7 @@ RCT_EXPORT_METHOD(runSynchronizedMeasurement:(NSDictionary *)params
     return;
   }
 
+  [self stopTimingSessionInternal];
   [self stopLiveCaptureInternal];
   [self stopGeneratorInternal];
 
@@ -734,10 +1208,13 @@ RCT_EXPORT_METHOD(runSynchronizedMeasurement:(NSDictionary *)params
 
     @try {
       NSError *err = nil;
-      if (![self configureMeasurementAudioSession:&err]) {
-        self->_isMeasuring.store(false);
-        reject(@"AUDIO_SESSION_ERROR", err.localizedDescription ?: @"Session activation failed", err);
-        return;
+      {
+        std::lock_guard<std::mutex> lock(self->_engineMutex);
+        if (![self ensureMeasurementAudioSessionLocked:&err]) {
+          self->_isMeasuring.store(false);
+          reject(@"AUDIO_SESSION_ERROR", err.localizedDescription ?: @"Session activation failed", err);
+          return;
+        }
       }
 
       NSString *leftB64 = params[@"stimulusLeftBase64"];

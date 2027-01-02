@@ -44,10 +44,6 @@ interface AppContextValue {
   preferences: GlobalPreferences;
   updatePreferences: (patch: Partial<GlobalPreferences>) => Promise<void>;
 
-  globalSettingsOpen: boolean;
-  openGlobalSettings: () => void;
-  closeGlobalSettings: () => void;
-
   micPermissionGranted: boolean | null;
   requestMicPermission: () => Promise<boolean>;
 
@@ -94,7 +90,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   const [preferences, setPreferences] = useState<GlobalPreferences>(
     DEFAULT_GLOBAL_PREFERENCES,
   );
-  const [globalSettingsOpen, setGlobalSettingsOpen] = useState(false);
 
   const [micPermissionGranted, setMicPermissionGranted] = useState<boolean | null>(
     null,
@@ -212,9 +207,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     },
     [],
   );
-
-  const openGlobalSettings = useCallback(() => setGlobalSettingsOpen(true), []);
-  const closeGlobalSettings = useCallback(() => setGlobalSettingsOpen(false), []);
 
   const selectMicrophone = useCallback(async (deviceId: string | null) => {
     try {
@@ -368,9 +360,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       setThemeMode,
       preferences,
       updatePreferences,
-      globalSettingsOpen,
-      openGlobalSettings,
-      closeGlobalSettings,
       micPermissionGranted,
       requestMicPermission,
       routeInfo,
@@ -396,9 +385,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       setThemeMode,
       preferences,
       updatePreferences,
-      globalSettingsOpen,
-      openGlobalSettings,
-      closeGlobalSettings,
       micPermissionGranted,
       requestMicPermission,
       routeInfo,

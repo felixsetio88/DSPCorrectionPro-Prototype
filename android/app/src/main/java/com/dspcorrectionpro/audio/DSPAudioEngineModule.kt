@@ -44,7 +44,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.abs
@@ -89,6 +92,38 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
     @Volatile private var generatorThread: Thread? = null
     @Volatile private var activeGeneratorTrack: AudioTrack? = null
 
+    // Persistent continuous full-duplex Timing Session state (Steps 3, 4, 5)
+    private class TimingCaptureSlot(
+        capacity: Int,
+        val preRollFrames: Int,
+        initialTargetFrames: Int
+    ) {
+        val recorded = FloatArray(capacity)
+        val writePos = AtomicInteger(0)
+        val targetTotalFrames = AtomicInteger(initialTargetFrames)
+        val clippedCount = AtomicInteger(0)
+        val preRollSignaled = AtomicBoolean(false)
+        val doneSignaled = AtomicBoolean(false)
+        val aborted = AtomicBoolean(false)
+        val preRollLatch = CountDownLatch(1)
+        val doneLatch = CountDownLatch(1)
+    }
+
+    private class TimingPlaySlot(val interleaved: FloatArray) {
+        var offsetFloats: Int = 0
+    }
+
+    private val timingSessionLock = Any()
+    private val timingSessionActive = AtomicBoolean(false)
+    @Volatile private var timingRecord: AudioRecord? = null
+    @Volatile private var timingTrack: AudioTrack? = null
+    @Volatile private var timingCaptureThread: Thread? = null
+    @Volatile private var timingPlayThread: Thread? = null
+    @Volatile private var timingSampleRate: Int = 48000
+    @Volatile private var timingHardwareLatencyMs: Double = 0.0
+    private val activeTimingCaptureSlot = AtomicReference<TimingCaptureSlot?>(null)
+    private val activeTimingPlaySlot = AtomicReference<TimingPlaySlot?>(null)
+
     // Synchronized measurement lock
     private val isMeasuring = AtomicBoolean(false)
 
@@ -98,7 +133,8 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
         if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
             focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
         ) {
-            val wasActive = isCapturing.get() || isGenerating.get()
+            val wasActive = isCapturing.get() || isGenerating.get() || timingSessionActive.get()
+            stopTimingSessionInternal()
             stopLiveCaptureInternal()
             stopSignalGeneratorInternal()
             if (wasActive) {
@@ -113,12 +149,14 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-            // Re-bind live AudioRecord if an external mic was just plugged in and no manual override was set
-            activeAudioRecord?.let { rec ->
-                resolveActiveInputDevice()?.let { target ->
-                    try {
-                        rec.setPreferredDevice(target)
-                    } catch (_: Exception) {}
+            // Re-bind live AudioRecord / Timing AudioRecord if an external mic was plugged in
+            val target = resolveActiveInputDevice()
+            if (target != null) {
+                activeAudioRecord?.let { rec ->
+                    try { rec.setPreferredDevice(target) } catch (_: Exception) {}
+                }
+                timingRecord?.let { rec ->
+                    try { rec.setPreferredDevice(target) } catch (_: Exception) {}
                 }
             }
             emitRouteChange()
@@ -131,10 +169,12 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                     preferredInputDeviceId = null
                 }
             }
+            val target = resolveActiveInputDevice()
             activeAudioRecord?.let { rec ->
-                try {
-                    rec.setPreferredDevice(resolveActiveInputDevice())
-                } catch (_: Exception) {}
+                try { rec.setPreferredDevice(target) } catch (_: Exception) {}
+            }
+            timingRecord?.let { rec ->
+                try { rec.setPreferredDevice(target) } catch (_: Exception) {}
             }
             emitRouteChange()
         }
@@ -263,10 +303,12 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                 deviceId.toIntOrNull()
             }
 
-            val rec = activeAudioRecord
-            if (rec != null) {
-                val targetDevice = resolveActiveInputDevice()
-                rec.setPreferredDevice(targetDevice)
+            val targetDevice = resolveActiveInputDevice()
+            activeAudioRecord?.let { rec ->
+                try { rec.setPreferredDevice(targetDevice) } catch (_: Exception) {}
+            }
+            timingRecord?.let { rec ->
+                try { rec.setPreferredDevice(targetDevice) } catch (_: Exception) {}
             }
 
             val info = buildRouteInfoMap()
@@ -290,6 +332,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
+        stopTimingSessionInternal()
         stopLiveCaptureInternal()
         requestAudioFocusIfNeeded()
 
@@ -447,6 +490,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
+        stopTimingSessionInternal()
         stopSignalGeneratorInternal()
         requestAudioFocusIfNeeded()
 
@@ -459,29 +503,8 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
         )
         val bufferBytes = max(minBytes, framesPerChunk * 2 * 4 * 2)
 
-        val trackBuilder = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(sampleRate)
-                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build()
-            )
-            .setBufferSizeInBytes(bufferBytes)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-        }
-
         val track = try {
-            trackBuilder.build()
+            buildLowLatencyStereoTrack(sampleRate, bufferBytes)
         } catch (e: Exception) {
             promise.reject("AUDIO_TRACK_INIT_FAILED", e.message ?: "Failed to create AudioTrack", e)
             return
@@ -628,6 +651,351 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
         generatorThread = null
     }
 
+    // --- Persistent Continuous Full-Duplex Timing Session (Steps 3, 4, 5) ---
+
+    private fun startTimingSessionInternal(): Pair<Int, Double> {
+        synchronized(timingSessionLock) {
+            if (timingSessionActive.get() && timingRecord != null && timingTrack != null) {
+                return Pair(timingSampleRate, timingHardwareLatencyMs)
+            }
+
+            teardownTimingSessionLocked()
+            requestAudioFocusIfNeeded()
+
+            val preferredRate = resolveHardwareSampleRate()
+            val (record, _) = createBestAudioRecordWithFallback(preferredRate, 4096)
+                ?: throw IllegalStateException("Unable to open hardware AudioRecord for timing session.")
+
+            val actualRate = record.sampleRate
+            val targetInput = resolveActiveInputDevice()
+            if (targetInput != null) {
+                try {
+                    record.setPreferredDevice(targetInput)
+                } catch (_: Exception) {}
+            }
+
+            val framesPerBuf = audioManager
+                .getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)
+                ?.toIntOrNull()
+                ?.coerceIn(64, 2048) ?: 256
+            val quantumFrames = max(256, min(512, framesPerBuf * 2))
+
+            val minTrackBytes = AudioTrack.getMinBufferSize(
+                actualRate,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_FLOAT
+            )
+            // Keep AudioTrack FIFO tight for low, stable latency across Front/Rear/Sub passes
+            val trackBufBytes = max(minTrackBytes, quantumFrames * 2 * 4 * 2)
+            val track = try {
+                buildLowLatencyStereoTrack(actualRate, trackBufBytes)
+            } catch (e: Exception) {
+                try { record.release() } catch (_: Exception) {}
+                throw IllegalStateException("Unable to open low-latency AudioTrack for timing session: ${e.message}", e)
+            }
+
+            val estLatencyMs = ((framesPerBuf.toDouble() * 2.5 + quantumFrames.toDouble()) / actualRate.toDouble()) * 1000.0
+
+            timingRecord = record
+            timingTrack = track
+            timingSampleRate = actualRate
+            timingHardwareLatencyMs = estLatencyMs
+            timingSessionActive.set(true)
+
+            val readyLatch = CountDownLatch(2)
+            val initError = AtomicReference<Exception?>(null)
+
+            timingCaptureThread = Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                val chunk = FloatArray(512)
+                try {
+                    record.startRecording()
+                    if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        throw IllegalStateException("Timing AudioRecord failed to enter recording state.")
+                    }
+                    readyLatch.countDown()
+
+                    while (timingSessionActive.get()) {
+                        val read = record.read(chunk, 0, chunk.size, AudioRecord.READ_BLOCKING)
+                        if (read <= 0) {
+                            if (timingSessionActive.get()) {
+                                initError.set(IllegalStateException("Timing microphone stream stalled."))
+                            }
+                            break
+                        }
+
+                        val slot = activeTimingCaptureSlot.get()
+                        if (slot != null && !slot.aborted.get()) {
+                            var localClipped = 0
+                            val curPos = slot.writePos.get()
+                            val toCopy = max(0, min(read, slot.recorded.size - curPos))
+                            for (i in 0 until toCopy) {
+                                val s = chunk[i]
+                                if (abs(s) >= 0.999f) localClipped++
+                                slot.recorded[curPos + i] = s
+                            }
+                            if (localClipped > 0) {
+                                slot.clippedCount.addAndGet(localClipped)
+                            }
+                            val nextPos = curPos + toCopy
+                            slot.writePos.set(nextPos)
+
+                            if (nextPos >= slot.preRollFrames && slot.preRollSignaled.compareAndSet(false, true)) {
+                                slot.preRollLatch.countDown()
+                            }
+                            if (slot.preRollSignaled.get() &&
+                                nextPos >= slot.targetTotalFrames.get() &&
+                                slot.doneSignaled.compareAndSet(false, true)
+                            ) {
+                                slot.doneLatch.countDown()
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    initError.set(e)
+                    readyLatch.countDown()
+                }
+            }, "DSPTimingSessionCaptureThread").also { it.start() }
+
+            timingPlayThread = Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                val outBuf = FloatArray(quantumFrames * 2)
+                try {
+                    track.play()
+                    readyLatch.countDown()
+
+                    while (timingSessionActive.get()) {
+                        val playSlot = activeTimingPlaySlot.get()
+                        if (playSlot != null) {
+                            val remaining = playSlot.interleaved.size - playSlot.offsetFloats
+                            if (remaining <= 0) {
+                                activeTimingPlaySlot.compareAndSet(playSlot, null)
+                                outBuf.fill(0f)
+                            } else {
+                                val copyCount = min(outBuf.size, remaining)
+                                System.arraycopy(playSlot.interleaved, playSlot.offsetFloats, outBuf, 0, copyCount)
+                                if (copyCount < outBuf.size) {
+                                    outBuf.fill(0f, copyCount, outBuf.size)
+                                }
+                                playSlot.offsetFloats += copyCount
+                                if (playSlot.offsetFloats >= playSlot.interleaved.size) {
+                                    activeTimingPlaySlot.compareAndSet(playSlot, null)
+                                }
+                            }
+                        } else {
+                            outBuf.fill(0f)
+                        }
+
+                        val written = track.write(outBuf, 0, outBuf.size, AudioTrack.WRITE_BLOCKING)
+                        if (written <= 0) break
+                    }
+                } catch (e: Exception) {
+                    initError.set(e)
+                    readyLatch.countDown()
+                }
+            }, "DSPTimingSessionPlayThread").also { it.start() }
+
+            val startedOk = readyLatch.await(2000, TimeUnit.MILLISECONDS)
+            val err = initError.get()
+            if (!startedOk || err != null) {
+                teardownTimingSessionLocked()
+                throw err ?: IllegalStateException("Timed out starting continuous timing audio session.")
+            }
+
+            return Pair(actualRate, estLatencyMs)
+        }
+    }
+
+    private fun teardownTimingSessionLocked() {
+        timingSessionActive.set(false)
+        activeTimingPlaySlot.set(null)
+        activeTimingCaptureSlot.getAndSet(null)?.let { slot ->
+            slot.aborted.set(true)
+            slot.preRollLatch.countDown()
+            slot.doneLatch.countDown()
+        }
+
+        timingTrack?.let { trk ->
+            try {
+                trk.pause()
+                trk.flush()
+                trk.stop()
+            } catch (_: Exception) {}
+        }
+        timingRecord?.let { rec ->
+            try {
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    rec.stop()
+                }
+            } catch (_: Exception) {}
+        }
+
+        timingCaptureThread?.let { t ->
+            if (t !== Thread.currentThread()) {
+                try { t.join(800) } catch (_: InterruptedException) {}
+            }
+        }
+        timingPlayThread?.let { t ->
+            if (t !== Thread.currentThread()) {
+                try { t.join(800) } catch (_: InterruptedException) {}
+            }
+        }
+        timingCaptureThread = null
+        timingPlayThread = null
+
+        timingTrack?.let { trk ->
+            try { trk.release() } catch (_: Exception) {}
+        }
+        timingRecord?.let { rec ->
+            try { rec.release() } catch (_: Exception) {}
+        }
+        timingTrack = null
+        timingRecord = null
+    }
+
+    private fun stopTimingSessionInternal() {
+        synchronized(timingSessionLock) {
+            teardownTimingSessionLocked()
+        }
+    }
+
+    @ReactMethod
+    fun startTimingSession(promise: Promise) {
+        if (ContextCompat.checkSelfPermission(reactContext, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            promise.reject("PERMISSION_DENIED", "Microphone permission is required for acoustic timing session.")
+            return
+        }
+        if (isMeasuring.get()) {
+            promise.reject("MEASUREMENT_IN_PROGRESS", "Another measurement is currently active.")
+            return
+        }
+
+        stopLiveCaptureInternal()
+        stopSignalGeneratorInternal()
+
+        try {
+            val (sr, latMs) = startTimingSessionInternal()
+            val res = Arguments.createMap().apply {
+                putInt("sampleRate", sr)
+                putDouble("hardwareLatencyMs", latMs)
+            }
+            promise.resolve(res)
+        } catch (e: Exception) {
+            promise.reject("TIMING_SESSION_ERROR", e.message ?: "Unable to start timing session.", e)
+        }
+    }
+
+    @ReactMethod
+    fun runTimingMeasurementInSession(params: ReadableMap, promise: Promise) {
+        if (ContextCompat.checkSelfPermission(reactContext, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            promise.reject("PERMISSION_DENIED", "Microphone permission is required for acoustic measurement.")
+            return
+        }
+        if (!isMeasuring.compareAndSet(false, true)) {
+            promise.reject("MEASUREMENT_IN_PROGRESS", "Another measurement is already active.")
+            return
+        }
+
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            try {
+                val (actualSampleRate, sessionLatencyMs) = startTimingSessionInternal()
+
+                val leftB64 = params.getString("stimulusLeftBase64")
+                    ?: throw IllegalArgumentException("Missing stimulusLeftBase64")
+                val rightB64 = params.getString("stimulusRightBase64") ?: leftB64
+                val requestedRate = if (params.hasKey("sampleRate") && params.getInt("sampleRate") > 0) {
+                    params.getInt("sampleRate")
+                } else {
+                    actualSampleRate
+                }
+                val preRollMs = if (params.hasKey("preRollMs")) params.getInt("preRollMs") else 240
+                val postRollMs = if (params.hasKey("postRollMs")) params.getInt("postRollMs") else 360
+
+                val rawLeftSamples = decodeBase64Float32(leftB64)
+                val rawRightSamples = decodeBase64Float32(rightB64)
+                val rawStimFrames = min(rawLeftSamples.size, rawRightSamples.size)
+                if (rawStimFrames <= 0) {
+                    throw IllegalArgumentException("Stimulus buffer is empty.")
+                }
+
+                val leftSamples = resampleFloatArray(rawLeftSamples, rawStimFrames, requestedRate, actualSampleRate)
+                val rightSamples = resampleFloatArray(rawRightSamples, rawStimFrames, requestedRate, actualSampleRate)
+                val stimFrames = min(leftSamples.size, rightSamples.size)
+
+                val preRollFrames = max(512, (actualSampleRate * preRollMs) / 1000)
+                val postRollFrames = max(512, (actualSampleRate * postRollMs) / 1000)
+                val maxCap = preRollFrames + stimFrames + postRollFrames + actualSampleRate
+
+                val interleaved = FloatArray(stimFrames * 2)
+                for (i in 0 until stimFrames) {
+                    interleaved[i * 2] = leftSamples[i]
+                    interleaved[i * 2 + 1] = rightSamples[i]
+                }
+
+                val captureSlot = TimingCaptureSlot(
+                    capacity = maxCap,
+                    preRollFrames = preRollFrames,
+                    initialTargetFrames = preRollFrames + stimFrames + postRollFrames
+                )
+                activeTimingCaptureSlot.set(captureSlot)
+
+                try {
+                    val preWaitMs = ((preRollFrames.toDouble() / actualSampleRate.toDouble()) * 1000.0).toLong() + 2000L
+                    if (!captureSlot.preRollLatch.await(preWaitMs, TimeUnit.MILLISECONDS) || captureSlot.aborted.get()) {
+                        throw IllegalStateException("Timed out waiting for timing session pre-roll frames.")
+                    }
+
+                    val actualPreRollFrames = captureSlot.writePos.get()
+                    val finalTargetFrames = min(maxCap, actualPreRollFrames + stimFrames + postRollFrames)
+                    captureSlot.targetTotalFrames.set(finalTargetFrames)
+
+                    // Hand stimulus directly to the already-running continuous AudioTrack thread
+                    activeTimingPlaySlot.set(TimingPlaySlot(interleaved))
+
+                    val playWaitMs = (((stimFrames + postRollFrames).toDouble() / actualSampleRate.toDouble()) * 1000.0).toLong() + 3500L
+                    captureSlot.doneLatch.await(playWaitMs, TimeUnit.MILLISECONDS)
+
+                    if (captureSlot.aborted.get()) {
+                        throw IllegalStateException("Timing session was interrupted before completion.")
+                    }
+
+                    val totalCaptured = min(finalTargetFrames, captureSlot.writePos.get())
+                    val finalBuffer = captureSlot.recorded.copyOf(totalCaptured)
+                    val encodedRecording = encodeFloat32Base64(finalBuffer)
+
+                    val result = Arguments.createMap().apply {
+                        putString("recordedBase64", encodedRecording)
+                        putInt("sampleRate", actualSampleRate)
+                        putInt("preRollSamples", actualPreRollFrames)
+                        putDouble("hardwareLatencyMs", sessionLatencyMs)
+                        putInt("clippedSamples", captureSlot.clippedCount.get())
+                    }
+                    promise.resolve(result)
+                } finally {
+                    activeTimingCaptureSlot.compareAndSet(captureSlot, null)
+                }
+            } catch (e: Exception) {
+                promise.reject("MEASUREMENT_FAILED", e.message ?: "Timing session measurement failed", e)
+            } finally {
+                isMeasuring.set(false)
+            }
+        }, "DSPTimingMeasurementRunner").start()
+    }
+
+    @ReactMethod
+    fun stopTimingSession(promise: Promise) {
+        stopTimingSessionInternal()
+        abandonAudioFocusIfIdle()
+        promise.resolve(true)
+    }
+
+    // --- Standalone Synchronized Full-Duplex Acoustic Measurement (Sweeps) ---
+
     @ReactMethod
     fun runSynchronizedMeasurement(params: ReadableMap, promise: Promise) {
         if (ContextCompat.checkSelfPermission(reactContext, Manifest.permission.RECORD_AUDIO)
@@ -641,6 +1009,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
+        stopTimingSessionInternal()
         stopLiveCaptureInternal()
         stopSignalGeneratorInternal()
         requestAudioFocusIfNeeded()
@@ -666,7 +1035,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                     throw IllegalArgumentException("Stimulus buffer is empty.")
                 }
 
-                val (record, _) = createBestAudioRecordWithFallback(requestedRate, 8192)
+                val (record, _) = createBestAudioRecordWithFallback(requestedRate, 4096)
                     ?: throw IllegalStateException("Unable to open hardware AudioRecord.")
 
                 val actualSampleRate = record.sampleRate
@@ -686,51 +1055,68 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                 val postRollFrames = max(512, (actualSampleRate * postRollMs) / 1000)
                 val totalRecordFrames = preRollFrames + stimFrames + postRollFrames
 
-                val interleaved = FloatArray(stimFrames * 2)
+                // Append brief silence tail (~100 ms) so the AudioTrack hardware FIFO drains the full stimulus tail cleanly
+                val drainTailFrames = max(512, (actualSampleRate * 100) / 1000)
+                val interleaved = FloatArray((stimFrames + drainTailFrames) * 2)
                 for (i in 0 until stimFrames) {
                     interleaved[i * 2] = leftSamples[i]
                     interleaved[i * 2 + 1] = rightSamples[i]
                 }
 
+                val framesPerBufferStr = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)
+                val framesPerBuf = framesPerBufferStr?.toIntOrNull()?.coerceIn(64, 2048) ?: 256
                 val minTrackBytes = AudioTrack.getMinBufferSize(
                     actualSampleRate,
                     AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_FLOAT
                 )
-                val trackBuilder = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setSampleRate(actualSampleRate)
-                            .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(max(minTrackBytes, 8192 * 8))
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                }
-                val track = trackBuilder.build()
+                // Conservative low-latency buffer size (never 64 KB) so stimulus playback starts tightly and drains quickly
+                val targetTrackBytes = max(minTrackBytes, min(framesPerBuf * 2 * 4 * 4, 2048 * 2 * 4))
+                val track = buildLowLatencyStereoTrack(actualSampleRate, targetTrackBytes)
 
                 val recorded = FloatArray(totalRecordFrames)
                 var recordedFrames = 0
                 var clippedCount = 0
+                var playbackDrainedCleanly = false
 
                 try {
+                    val startPlayLatch = CountDownLatch(1)
+                    val playReadyLatch = CountDownLatch(1)
+                    val playError = AtomicReference<Exception?>(null)
+
+                    // Pre-launch playback thread waiting on startPlayLatch so trigger coincides tightly with actualPreRollFrames
+                    val playThread = Thread({
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                        try {
+                            track.play()
+                            playReadyLatch.countDown()
+                            if (!startPlayLatch.await(5000, TimeUnit.MILLISECONDS)) {
+                                return@Thread
+                            }
+                            var writtenFloats = 0
+                            val writeStep = 1024 // 512 stereo frames per write
+                            while (writtenFloats < interleaved.size) {
+                                val count = min(writeStep, interleaved.size - writtenFloats)
+                                val w = track.write(interleaved, writtenFloats, count, AudioTrack.WRITE_BLOCKING)
+                                if (w <= 0) break
+                                writtenFloats += w
+                            }
+                        } catch (e: Exception) {
+                            playError.set(e)
+                            playReadyLatch.countDown()
+                        }
+                    }, "DSPStimulusPlayThread")
+                    playThread.start()
+                    playReadyLatch.await(1000, TimeUnit.MILLISECONDS)
+
                     record.startRecording()
                     if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        startPlayLatch.countDown()
                         throw IllegalStateException("AudioRecord failed to enter recording state.")
                     }
 
-                    // 1. Capture pre-roll ambient noise floor before starting playback
-                    val chunk = FloatArray(1024)
+                    // 1. Capture pre-roll ambient noise floor before triggering stimulus playback
+                    val chunk = FloatArray(512)
                     while (recordedFrames < preRollFrames) {
                         val toRead = min(chunk.size, preRollFrames - recordedFrames)
                         val read = record.read(chunk, 0, toRead, AudioRecord.READ_BLOCKING)
@@ -745,26 +1131,8 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
                     val actualPreRollFrames = recordedFrames
 
-                    // 2. Launch playback thread simultaneously with continuous input drain
-                    val playError = AtomicReference<Exception?>(null)
-                    val playThread = Thread({
-                        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-                        try {
-                            track.play()
-                            var writtenFloats = 0
-                            val writeStep = 2048
-                            while (writtenFloats < interleaved.size) {
-                                val count = min(writeStep, interleaved.size - writtenFloats)
-                                val w = track.write(interleaved, writtenFloats, count, AudioTrack.WRITE_BLOCKING)
-                                if (w <= 0) break
-                                writtenFloats += w
-                            }
-                        } catch (e: Exception) {
-                            playError.set(e)
-                        }
-                    }, "DSPStimulusPlayThread")
-
-                    playThread.start()
+                    // 2. Release pre-armed playback thread immediately at exact end of pre-roll
+                    startPlayLatch.countDown()
 
                     // 3. Continue capturing continuously until totalRecordFrames completed
                     while (recordedFrames < totalRecordFrames) {
@@ -781,10 +1149,9 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
                     playThread.join(4000)
                     playError.get()?.let { throw it }
+                    playbackDrainedCleanly = true
 
                     val ts = AudioTimestamp()
-                    val framesPerBufferStr = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)
-                    val framesPerBuf = framesPerBufferStr?.toIntOrNull() ?: 256
                     val estLatencyMs = if (track.getTimestamp(ts) && ts.framePosition > 0) {
                         (framesPerBuf.toDouble() * 2.0 / actualSampleRate.toDouble()) * 1000.0
                     } else {
@@ -798,6 +1165,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                     }
 
                     val encodedRecording = encodeFloat32Base64(finalBuffer)
+
                     val result = Arguments.createMap().apply {
                         putString("recordedBase64", encodedRecording)
                         putInt("sampleRate", actualSampleRate)
@@ -808,9 +1176,14 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
                     promise.resolve(result)
                 } finally {
                     try {
-                        track.pause()
-                        track.flush()
-                        track.stop()
+                        if (playbackDrainedCleanly) {
+                            // Allow queued silence tail to finish cleanly without hard flush-clipping
+                            track.stop()
+                        } else {
+                            track.pause()
+                            track.flush()
+                            track.stop()
+                        }
                     } catch (_: Exception) {}
                     track.release()
                     try {
@@ -953,17 +1326,37 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
     // --- Helpers ---
 
+    private fun buildMediaAudioAttributes(): AudioAttributes =
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+
+    private fun buildLowLatencyStereoTrack(sampleRate: Int, bufferBytes: Int): AudioTrack {
+        val builder = AudioTrack.Builder()
+            .setAudioAttributes(buildMediaAudioAttributes())
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setSampleRate(sampleRate)
+                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build()
+            )
+            .setBufferSizeInBytes(bufferBytes)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        }
+        return builder.build()
+    }
+
     private fun requestAudioFocusIfNeeded() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 if (audioFocusRequest == null) {
                     audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-                        .setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                .build()
-                        )
+                        .setAudioAttributes(buildMediaAudioAttributes())
                         .setOnAudioFocusChangeListener(focusChangeListener, mainHandler)
                         .build()
                 }
@@ -980,7 +1373,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
     }
 
     private fun abandonAudioFocusIfIdle() {
-        if (isCapturing.get() || isGenerating.get() || isMeasuring.get()) return
+        if (isCapturing.get() || isGenerating.get() || timingSessionActive.get() || isMeasuring.get()) return
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
@@ -1121,7 +1514,8 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
 
     /**
      * Unified active input resolver used identically by buildRouteInfoMap(), startLiveCapture(),
-     * and runSynchronizedMeasurement() so hardware AudioRecord ALWAYS binds to the exact mic displayed in UI.
+     * startTimingSession(), and runSynchronizedMeasurement() so hardware AudioRecord ALWAYS binds
+     * to the exact mic displayed in UI.
      */
     private fun resolveActiveInputDevice(): AudioDeviceInfo? {
         val rawInputs = listFilteredInputDevices()
@@ -1136,6 +1530,32 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
         }?.let { return it }
 
         return rawInputs.firstOrNull()
+    }
+
+    /**
+     * Resolves the real active media output device without falsely blaming Bluetooth when a
+     * wired AUX cable or USB DAC is connected alongside a paired Bluetooth watch/head unit.
+     */
+    private fun resolveActiveOutputDevice(): AudioDeviceInfo? {
+        // Android 13+ (API 33+): ask AudioManager for the actual routed media playback device
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                val routed = audioManager
+                    .getAudioDevicesForAttributes(buildMediaAudioAttributes())
+                    .filter { it.isSink }
+                if (routed.isNotEmpty()) {
+                    return routed.first()
+                }
+            } catch (_: Exception) {}
+        }
+
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { it.isSink }
+        // Prioritize wired/USB output over Bluetooth so paired BT peripherals don't cause false warnings
+        return outputs.firstOrNull { classifyOutputCategory(it.type) == "usb" }
+            ?: outputs.firstOrNull { classifyOutputCategory(it.type) == "wired" }
+            ?: outputs.firstOrNull { classifyOutputCategory(it.type) == "bluetooth" }
+            ?: outputs.firstOrNull { classifyOutputCategory(it.type) == "speaker" }
+            ?: outputs.firstOrNull()
     }
 
     private fun classifyInputCategory(type: Int): String = when (type) {
@@ -1234,16 +1654,10 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
         val selectedName = activeInput?.let { friendlyInputName(it) } ?: "Internal Microphone"
         val selectedCat = activeInput?.let { classifyInputCategory(it.type) } ?: "internal"
 
-        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { it.isSink }
-        val activeOutput = outputs.firstOrNull { classifyOutputCategory(it.type) == "bluetooth" }
-            ?: outputs.firstOrNull { classifyOutputCategory(it.type) == "usb" }
-            ?: outputs.firstOrNull { classifyOutputCategory(it.type) == "wired" }
-            ?: outputs.firstOrNull { classifyOutputCategory(it.type) == "speaker" }
-            ?: outputs.firstOrNull()
-
+        val activeOutput = resolveActiveOutputDevice()
         val outCat = activeOutput?.let { classifyOutputCategory(it.type) } ?: "speaker"
         val outName = activeOutput?.let { friendlyOutputName(it) } ?: "Device Speaker"
-        val sr = activeAudioRecord?.sampleRate ?: resolveHardwareSampleRate()
+        val sr = timingRecord?.sampleRate ?: activeAudioRecord?.sampleRate ?: resolveHardwareSampleRate()
         val framesPerBuf = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull() ?: 256
         val estBufMs = (framesPerBuf.toDouble() / sr.toDouble()) * 1000.0
 
@@ -1317,7 +1731,8 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
     }
 
     override fun onHostPause() {
-        val wasActive = isCapturing.get() || isGenerating.get()
+        val wasActive = isCapturing.get() || isGenerating.get() || timingSessionActive.get()
+        stopTimingSessionInternal()
         stopLiveCaptureInternal()
         stopSignalGeneratorInternal()
         abandonAudioFocusIfIdle()
@@ -1327,6 +1742,7 @@ class DSPAudioEngineModule(private val reactContext: ReactApplicationContext) :
     }
 
     override fun onHostDestroy() {
+        stopTimingSessionInternal()
         stopLiveCaptureInternal()
         stopSignalGeneratorInternal()
         abandonAudioFocusIfIdle()

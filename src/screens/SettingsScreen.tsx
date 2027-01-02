@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ScrollView,
   StyleSheet,
@@ -38,7 +38,12 @@ export const SettingsScreen: React.FC = () => {
   } = useApp();
 
   const [isSliding, setIsSliding] = useState(false);
+  const [draftTempC, setDraftTempC] = useState(preferences.ambientTempC);
   const [calFeedback, setCalFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraftTempC(preferences.ambientTempC);
+  }, [preferences.ambientTempC]);
 
   const micOptions = useMemo(() => {
     const inputs = routeInfo?.inputs ?? [];
@@ -68,12 +73,10 @@ export const SettingsScreen: React.FC = () => {
 
   const tempDisplay =
     preferences.temperatureUnit === 'F'
-      ? `${Math.round(celsiusToFahrenheit(preferences.ambientTempC))} °F`
-      : `${Math.round(preferences.ambientTempC)} °C`;
+      ? `${Math.round(celsiusToFahrenheit(draftTempC))} °F`
+      : `${Math.round(draftTempC)} °C`;
 
-  const soundSpeed = (
-    speedOfSoundCmPerMs(preferences.ambientTempC) * 10
-  ).toFixed(1);
+  const soundSpeed = (speedOfSoundCmPerMs(draftTempC) * 10).toFixed(1);
 
   const handleLoadCal = async () => {
     const res = await importCalibrationForActiveMic();
@@ -84,7 +87,7 @@ export const SettingsScreen: React.FC = () => {
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg }]}>
-      <TopHeader title="Settings" />
+      <TopHeader title="Settings" hideMicPill />
 
       <ScrollView
         style={styles.flexOne}
@@ -163,11 +166,11 @@ export const SettingsScreen: React.FC = () => {
 
         <View style={styles.sliderWithStepRow}>
           <TouchableOpacity
-            onPress={() =>
-              updatePreferences({
-                ambientTempC: Math.max(-10, preferences.ambientTempC - 1),
-              })
-            }
+            onPress={() => {
+              const next = Math.max(-10, draftTempC - 1);
+              setDraftTempC(next);
+              updatePreferences({ ambientTempC: next });
+            }}
             style={[
               styles.stepBtn,
               {
@@ -185,8 +188,11 @@ export const SettingsScreen: React.FC = () => {
               min={-10}
               max={45}
               step={1}
-              value={preferences.ambientTempC}
-              onChange={ambientTempC => updatePreferences({ ambientTempC })}
+              value={draftTempC}
+              onChange={setDraftTempC}
+              onChangeComplete={ambientTempC =>
+                updatePreferences({ ambientTempC })
+              }
               onSlidingStateChange={setIsSliding}
               leftLabel={
                 preferences.temperatureUnit === 'F' ? '14 °F' : '-10 °C'
@@ -200,11 +206,11 @@ export const SettingsScreen: React.FC = () => {
             />
           </View>
           <TouchableOpacity
-            onPress={() =>
-              updatePreferences({
-                ambientTempC: Math.min(45, preferences.ambientTempC + 1),
-              })
-            }
+            onPress={() => {
+              const next = Math.min(45, draftTempC + 1);
+              setDraftTempC(next);
+              updatePreferences({ ambientTempC: next });
+            }}
             style={[
               styles.stepBtn,
               {

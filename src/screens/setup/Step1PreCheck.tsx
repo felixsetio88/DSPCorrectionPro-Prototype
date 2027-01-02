@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   ScrollView,
@@ -85,11 +85,20 @@ export const Step1PreCheck: React.FC<Step1PreCheckProps> = ({
     updateCustomTargetPoints,
   } = useApp();
 
+  const scrollRef = useRef<ScrollView | null>(null);
   const [calMessage, setCalMessage] = useState<string | null>(null);
   const [editHzSheetOpen, setEditHzSheetOpen] = useState(false);
   const [hzEditorText, setHzEditorText] = useState('');
   const [customCurveSheetOpen, setCustomCurveSheetOpen] = useState(false);
   const [isSlidingCurve, setIsSlidingCurve] = useState(false);
+  const [draftCustomPoints, setDraftCustomPoints] =
+    useState<CustomTargetPoint[]>(customTargetPoints);
+  const draftCustomPointsRef = useRef<CustomTargetPoint[]>(customTargetPoints);
+  draftCustomPointsRef.current = draftCustomPoints;
+
+  useEffect(() => {
+    setDraftCustomPoints(customTargetPoints);
+  }, [customTargetPoints]);
 
   const micOptions = useMemo(() => {
     const inputs = routeInfo?.inputs ?? [];
@@ -165,16 +174,27 @@ export const Step1PreCheck: React.FC<Step1PreCheckProps> = ({
     }
   };
 
-  const handleCustomPointChange = (idx: number, nextDb: number) => {
-    const next = customTargetPoints.map((pt, i) =>
-      i === idx ? { ...pt, db: nextDb } : pt,
+  const handleCustomPointDrag = (idx: number, nextDb: number) => {
+    setDraftCustomPoints(prev => {
+      const next = prev.map((pt, i) => (i === idx ? { ...pt, db: nextDb } : pt));
+      draftCustomPointsRef.current = next;
+      return next;
+    });
+  };
+
+  const handleCustomPointCommit = (idx: number, finalDb: number) => {
+    const next = draftCustomPointsRef.current.map((pt, i) =>
+      i === idx ? { ...pt, db: finalDb } : pt,
     );
+    draftCustomPointsRef.current = next;
+    setDraftCustomPoints(next);
     updateCustomTargetPoints(next);
   };
 
   return (
     <View style={styles.flexOne}>
       <ScrollView
+        ref={scrollRef}
         style={styles.flexOne}
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
@@ -378,6 +398,22 @@ export const Step1PreCheck: React.FC<Step1PreCheckProps> = ({
         />
       </ScrollView>
 
+      {!confirmedFlatDsp ? (
+        <TouchableOpacity
+          onPress={() => scrollRef.current?.scrollToEnd({ animated: true })}
+          activeOpacity={0.75}
+          style={[
+            styles.confirmHintBar,
+            { backgroundColor: colors.bg, borderTopColor: colors.border },
+          ]}
+        >
+          <Text style={[styles.confirmHintText, { color: colors.textMuted }]}>
+            Confirm head unit Time Alignment & EQ are set to Flat (0) above to
+            continue.
+          </Text>
+        </TouchableOpacity>
+      ) : null}
+
       <SetupStickyFooter
         onPrimary={onContinue}
         primaryLabel="Continue"
@@ -434,9 +470,10 @@ export const Step1PreCheck: React.FC<Step1PreCheckProps> = ({
         footer={
           <View style={styles.customFooterRow}>
             <TouchableOpacity
-              onPress={() =>
-                updateCustomTargetPoints(DEFAULT_CUSTOM_TARGET_POINTS)
-              }
+              onPress={() => {
+                setDraftCustomPoints(DEFAULT_CUSTOM_TARGET_POINTS);
+                updateCustomTargetPoints(DEFAULT_CUSTOM_TARGET_POINTS);
+              }}
               style={[
                 styles.resetCurveBtn,
                 {
@@ -465,7 +502,7 @@ export const Step1PreCheck: React.FC<Step1PreCheckProps> = ({
           </View>
         }
       >
-        {customTargetPoints.map((pt: CustomTargetPoint, idx: number) => (
+        {draftCustomPoints.map((pt: CustomTargetPoint, idx: number) => (
           <View key={`cust-${pt.freqHz}`} style={styles.customBandRow}>
             <View style={styles.customBandHeader}>
               <Text style={[styles.customBandFreq, { color: colors.text }]}>
@@ -492,7 +529,8 @@ export const Step1PreCheck: React.FC<Step1PreCheckProps> = ({
               max={12}
               step={0.5}
               value={pt.db}
-              onChange={val => handleCustomPointChange(idx, val)}
+              onChange={val => handleCustomPointDrag(idx, val)}
+              onChangeComplete={val => handleCustomPointCommit(idx, val)}
               onSlidingStateChange={setIsSlidingCurve}
             />
           </View>
@@ -681,5 +719,16 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.bold,
     fontSize: 12,
     fontVariant: ['tabular-nums'],
+  },
+  confirmHintBar: {
+    paddingHorizontal: 16,
+    paddingTop: 7,
+    paddingBottom: 2,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  confirmHintText: {
+    fontFamily: FONTS.medium,
+    fontSize: 11,
+    textAlign: 'center',
   },
 });

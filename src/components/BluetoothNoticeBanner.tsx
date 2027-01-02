@@ -7,15 +7,21 @@ import { BluetoothIcon } from './VectorIcons';
 interface BluetoothNoticeBannerProps {
   onManualDistancePress?: () => void;
   manualActive?: boolean;
+  inputOnly?: boolean;
 }
 
 export const BluetoothNoticeBanner: React.FC<BluetoothNoticeBannerProps> = ({
   onManualDistancePress,
   manualActive,
+  inputOnly = false,
 }) => {
   const { colors, routeInfo, preferences } = useApp();
 
-  if (!routeInfo?.isBluetoothOutput && !routeInfo?.isBluetoothInput) {
+  const shouldWarn = inputOnly
+    ? Boolean(routeInfo?.isBluetoothInput)
+    : Boolean(routeInfo?.isBluetoothOutput || routeInfo?.isBluetoothInput);
+
+  if (!shouldWarn) {
     return null;
   }
 
@@ -33,7 +39,9 @@ export const BluetoothNoticeBanner: React.FC<BluetoothNoticeBannerProps> = ({
     >
       <BluetoothIcon size={15} color={colors.accentBlue} />
       <Text style={[styles.text, { color: colors.textSecondary }]} numberOfLines={2}>
-        Bluetooth active. Use wired AUX/USB for best timing accuracy.
+        {inputOnly
+          ? 'Bluetooth microphone active (narrowband). Use built-in or wired USB mic for accurate SPL.'
+          : 'Bluetooth active. Use wired AUX/USB for best timing accuracy.'}
       </Text>
       {onManualDistancePress ? (
         <TouchableOpacity

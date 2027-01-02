@@ -66,18 +66,32 @@ export function analyzeRecordedSweep(
     };
   }
 
-  // Compute pre-roll ambient noise floor RMS vs active sweep RMS
-  let noiseSq = 0;
+  // Compute DC-removed pre-roll ambient noise floor RMS vs active sweep RMS
+  let noiseMean = 0;
   const noiseCount = Math.max(1, activeStart);
+  if (activeStart > 64) {
+    for (let i = 0; i < activeStart; i++) {
+      noiseMean += recorded[i];
+    }
+    noiseMean /= activeStart;
+  }
+  let noiseSq = 0;
   for (let i = 0; i < activeStart; i++) {
-    noiseSq += recorded[i] * recorded[i];
+    const d = recorded[i] - noiseMean;
+    noiseSq += d * d;
   }
   const noiseRms = activeStart > 64 ? Math.sqrt(noiseSq / noiseCount) : 1e-6;
 
-  let sigSq = 0;
   const sigCheckLen = Math.min(activeRec.length, stimulus.sweep.length);
+  let sigMean = 0;
   for (let i = 0; i < sigCheckLen; i++) {
-    sigSq += activeRec[i] * activeRec[i];
+    sigMean += activeRec[i];
+  }
+  sigMean /= Math.max(1, sigCheckLen);
+  let sigSq = 0;
+  for (let i = 0; i < sigCheckLen; i++) {
+    const d = activeRec[i] - sigMean;
+    sigSq += d * d;
   }
   const sigRms = Math.sqrt(sigSq / Math.max(1, sigCheckLen));
 

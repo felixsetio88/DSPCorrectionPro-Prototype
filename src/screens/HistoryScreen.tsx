@@ -152,7 +152,10 @@ export const HistoryScreen: React.FC = () => {
     mode: 'save' | 'share',
   ) => {
     try {
-      const { pdfBase64 } = generateTuningReportPdfBase64(report);
+      const { pdfBase64 } = generateTuningReportPdfBase64(
+        report,
+        preferences.distanceUnit,
+      );
       const res = await DSPAudioEngine.exportPdfFile({
         fileName: `${report.name}.pdf`,
         pdfBase64,

@@ -7,6 +7,7 @@ import Svg, {
   Path,
   Rect,
   Text as SvgText,
+  TSpan,
 } from 'react-native-svg';
 import { useApp } from '../context/AppContext';
 import { formatDistanceFromCm } from '../services/storage';
@@ -133,13 +134,13 @@ export const CarCabinDiagram: React.FC<CarCabinDiagramProps> = ({
           fill={colors.text}
         >
           {id}{' '}
-          <SvgText
+          <TSpan
             fontSize={9}
             fontFamily={FONTS.bold}
             fill={isMeasured ? accentColor : colors.textMuted}
           >
             {primary}
-          </SvgText>
+          </TSpan>
         </SvgText>
         <SvgText
           x={badgeX + 8}

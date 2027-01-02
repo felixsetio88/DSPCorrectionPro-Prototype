@@ -216,9 +216,23 @@ export const Step5SubTiming: React.FC<Step5SubTimingProps> = ({
 
         {/* Subwoofer Delay Telemetry */}
         <View style={styles.subDelayRow}>
-          <Text style={[styles.microHeader, { color: colors.textMuted }]}>
-            SUBWOOFER DELAY
-          </Text>
+          <View style={styles.subLabelCluster}>
+            <Text style={[styles.microHeader, { color: colors.textMuted }]}>
+              SUBWOOFER DELAY
+            </Text>
+            {subMeasurement && subMeasurement.delayToAddMs <= 0.005 ? (
+              <View
+                style={[
+                  styles.refBadge,
+                  { backgroundColor: colors.emeraldMuted },
+                ]}
+              >
+                <Text style={[styles.refBadgeText, { color: colors.emerald }]}>
+                  REF (FARTHEST)
+                </Text>
+              </View>
+            ) : null}
+          </View>
           <View style={styles.subDelayRight}>
             <Text
               style={[
@@ -325,9 +339,26 @@ const styles = StyleSheet.create({
   },
   subDelayRow: {
     flexDirection: 'row',
-    alignItems: 'baseline',
+    alignItems: 'center',
     justifyContent: 'space-between',
     gap: 12,
+  },
+  subLabelCluster: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 1,
+  },
+  refBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 5,
+  },
+  refBadgeText: {
+    fontFamily: FONTS.bold,
+    fontSize: 8.5,
+    letterSpacing: 0.5,
   },
   microHeader: {
     fontFamily: FONTS.semiBold,

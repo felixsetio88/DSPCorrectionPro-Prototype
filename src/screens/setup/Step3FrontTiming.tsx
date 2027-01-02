@@ -125,9 +125,23 @@ export const Step3FrontTiming: React.FC<Step3FrontTimingProps> = ({
         {/* 2-Column Telemetry Readout */}
         <View style={styles.telemetryGrid}>
           <View style={styles.telemetryCol}>
-            <Text style={[styles.telemetryLabel, { color: colors.textMuted }]}>
-              FRONT LEFT (FL)
-            </Text>
+            <View style={styles.labelRow}>
+              <Text style={[styles.telemetryLabel, { color: colors.textMuted }]}>
+                FRONT LEFT (FL)
+              </Text>
+              {flMeasurement && flMeasurement.delayToAddMs <= 0.005 ? (
+                <View
+                  style={[
+                    styles.refBadge,
+                    { backgroundColor: colors.emeraldMuted },
+                  ]}
+                >
+                  <Text style={[styles.refBadgeText, { color: colors.emerald }]}>
+                    REF (FARTHEST)
+                  </Text>
+                </View>
+              ) : null}
+            </View>
             <Text
               style={[
                 styles.telemetryMs,
@@ -164,9 +178,23 @@ export const Step3FrontTiming: React.FC<Step3FrontTimingProps> = ({
           />
 
           <View style={styles.telemetryCol}>
-            <Text style={[styles.telemetryLabel, { color: colors.textMuted }]}>
-              FRONT RIGHT (FR)
-            </Text>
+            <View style={styles.labelRow}>
+              <Text style={[styles.telemetryLabel, { color: colors.textMuted }]}>
+                FRONT RIGHT (FR)
+              </Text>
+              {frMeasurement && frMeasurement.delayToAddMs <= 0.005 ? (
+                <View
+                  style={[
+                    styles.refBadge,
+                    { backgroundColor: colors.emeraldMuted },
+                  ]}
+                >
+                  <Text style={[styles.refBadgeText, { color: colors.emerald }]}>
+                    REF (FARTHEST)
+                  </Text>
+                </View>
+              ) : null}
+            </View>
             <Text
               style={[
                 styles.telemetryMs,
@@ -276,6 +304,22 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.semiBold,
     fontSize: 10,
     letterSpacing: 0.9,
+  },
+  labelRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 5,
+  },
+  refBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 5,
+  },
+  refBadgeText: {
+    fontFamily: FONTS.bold,
+    fontSize: 8.5,
+    letterSpacing: 0.5,
   },
   telemetryMs: {
     fontFamily: FONTS.bold,

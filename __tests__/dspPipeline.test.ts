@@ -11,6 +11,7 @@ import {
   decodeBase64ToFloat32,
   encodeFloat32ToBase64,
 } from '../src/dsp/fft';
+import { aggregateSpectrumToOctaveBands } from '../src/dsp/octaveSmoothing';
 import { RtaRealtimeProcessor } from '../src/dsp/rtaProcessor';
 import {
   generateExponentialSineSweep,
@@ -656,5 +657,189 @@ describe('DSPCorrectionPro End-to-End Real Signal Processing Pipeline', () => {
     );
 
     expect(peak63Z.db - peak63A.db).toBeGreaterThan(20);
+  });
+
+  test('Regression: RTA octave aggregation applies Hann ENBW (1.5) and proportional sub-bin scaling for flat 1/3 vs 1/24 pink/white noise', () => {
+    const sr = 48000;
+    const N = 8192;
+    const frames = 24;
+
+    // 1. White noise: verify total summed power across 1/3 and 1/24 bands matches true broadband RMS^2 (no +1.76 dB Hann ENBW error)
+    let rng = 2463534242;
+    const nextRand = () => {
+      rng ^= rng << 13;
+      rng ^= rng >>> 17;
+      rng ^= rng << 5;
+      return ((rng >>> 0) / 4294967295) * 2 - 1;
+    };
+
+    const whiteAccum = new Float64Array((N >> 1) + 1);
+    let trueWhiteMsSum = 0;
+    for (let f = 0; f < frames; f++) {
+      const buf = new Float32Array(N);
+      for (let i = 0; i < N; i++) {
+        const s = nextRand() * 0.4;
+        buf[i] = s;
+        trueWhiteMsSum += s * s;
+      }
+      const { powerBins } = computeSingleSidedPowerSpectrum(buf, N);
+      for (let k = 0; k < powerBins.length; k++) {
+        whiteAccum[k] += powerBins[k] / frames;
+      }
+    }
+    const trueWhiteMs = trueWhiteMsSum / (frames * N);
+    const white13 = aggregateSpectrumToOctaveBands(whiteAccum, sr, N, '1/3', 20, 20000);
+    const white124 = aggregateSpectrumToOctaveBands(whiteAccum, sr, N, '1/24', 20, 20000);
+    const sum13 = white13.powerValues.reduce((a, b) => a + b, 0);
+    const sum124 = white124.powerValues.reduce((a, b) => a + b, 0);
+    // Expected energy in [20 Hz, 20 kHz] is ~20000/24000 = 83.3% of total Nyquist power; check within ±0.6 dB
+    const expectedInBandMs = trueWhiteMs * (20000 / (sr / 2));
+    const err13Db = 10 * Math.log10(sum13 / expectedInBandMs);
+    const err124Db = 10 * Math.log10(sum124 / expectedInBandMs);
+    expect(Math.abs(err13Db)).toBeLessThan(0.6);
+    expect(Math.abs(err124Db)).toBeLessThan(0.6);
+
+    // 2. Pink noise (Paul Kellet filter): verify flat response from 30 Hz to 10 kHz in both 1/3 and 1/24 octave (no +6 to +12 dB sub-bin bass boost!)
+    let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+    const pinkAccum = new Float64Array((N >> 1) + 1);
+    // Warm up pink filter
+    for (let i = 0; i < 4096; i++) {
+      const w = nextRand();
+      b0 = 0.99886 * b0 + w * 0.0555179;
+      b1 = 0.99332 * b1 + w * 0.0750759;
+      b2 = 0.96900 * b2 + w * 0.1538520;
+      b3 = 0.86650 * b3 + w * 0.3104856;
+      b4 = 0.55000 * b4 + w * 0.5329522;
+      b5 = -0.7616 * b5 - w * 0.0168980;
+      b6 = w * 0.115926;
+    }
+    for (let f = 0; f < frames * 2; f++) {
+      const buf = new Float32Array(N);
+      for (let i = 0; i < N; i++) {
+        const w = nextRand();
+        b0 = 0.99886 * b0 + w * 0.0555179;
+        b1 = 0.99332 * b1 + w * 0.0750759;
+        b2 = 0.96900 * b2 + w * 0.1538520;
+        b3 = 0.86650 * b3 + w * 0.3104856;
+        b4 = 0.55000 * b4 + w * 0.5329522;
+        b5 = -0.7616 * b5 - w * 0.0168980;
+        buf[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.08;
+        b6 = w * 0.115926;
+      }
+      const { powerBins } = computeSingleSidedPowerSpectrum(buf, N);
+      for (let k = 0; k < powerBins.length; k++) {
+        pinkAccum[k] += powerBins[k] / (frames * 2);
+      }
+    }
+
+    const avgBandDb = (
+      freqs: Float64Array,
+      powers: Float64Array,
+      loHz: number,
+      hiHz: number,
+    ) => {
+      let sum = 0;
+      let cnt = 0;
+      for (let i = 0; i < freqs.length; i++) {
+        if (freqs[i] >= loHz && freqs[i] <= hiHz) {
+          sum += 10 * Math.log10(Math.max(1e-13, powers[i]));
+          cnt++;
+        }
+      }
+      return sum / Math.max(1, cnt);
+    };
+
+    const pink13 = aggregateSpectrumToOctaveBands(pinkAccum, sr, N, '1/3', 20, 20000);
+    const pink124 = aggregateSpectrumToOctaveBands(pinkAccum, sr, N, '1/24', 20, 20000);
+
+    const bass13 = avgBandDb(pink13.freqsHz, pink13.powerValues, 30, 80);
+    const mid13 = avgBandDb(pink13.freqsHz, pink13.powerValues, 500, 10000);
+    const bass124 = avgBandDb(pink124.freqsHz, pink124.powerValues, 30, 80);
+    const mid124 = avgBandDb(pink124.freqsHz, pink124.powerValues, 500, 10000);
+
+    expect(Math.abs(bass13 - mid13)).toBeLessThan(1.8);
+    expect(Math.abs(bass124 - mid124)).toBeLessThan(1.8);
+    // 1/24 octave bands are 1/8 the width of 1/3 octave bands -> ~9.03 dB lower per band across the entire spectrum
+    expect(mid13 - mid124).toBeCloseTo(9.03, 0);
+    expect(bass13 - bass124).toBeCloseTo(9.03, 0);
+
+    // 3. Pure 1 kHz tone keeps accurate RMS dBFS in 1/3 octave
+    const tone = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      tone[i] = Math.sin((2 * Math.PI * 1000 * i) / sr); // -3.01 dBFS RMS
+    }
+    const { powerBins: toneBins } = computeSingleSidedPowerSpectrum(tone, N);
+    const tone13 = aggregateSpectrumToOctaveBands(toneBins, sr, N, '1/3', 20, 20000);
+    let peakToneDb = -Infinity;
+    for (let i = 0; i < tone13.powerValues.length; i++) {
+      const db = 10 * Math.log10(Math.max(1e-13, tone13.powerValues[i]));
+      if (db > peakToneDb) peakToneDb = db;
+    }
+    expect(peakToneDb).toBeCloseTo(-3.01, 0);
+  });
+
+  test('Regression: Sweep SNR gate removes ADC DC bias before computing RMS and PDF supports inches distance unit', () => {
+    const sr = 48000;
+    const stim = generateExponentialSineSweep(sr, 1.2, 20, 20000, 0.82);
+    const preRoll = Math.round(sr * 0.15);
+    const postRoll = Math.round(sr * 0.25);
+
+    // Inject a massive +0.18 constant ADC DC bias that would ruin un-centered SNR
+    const dcBias = 0.18;
+    const rec = new Float32Array(preRoll + stim.sweep.length + postRoll);
+    for (let i = 0; i < rec.length; i++) {
+      rec[i] = dcBias + Math.sin(i * 1.13) * 0.0005;
+    }
+    const delaySamples = Math.round(0.005 * sr);
+    for (let i = 0; i < stim.sweep.length; i++) {
+      rec[preRoll + delaySamples + i] += stim.sweep[i] * 0.08;
+    }
+
+    const sweepRes = analyzeRecordedSweep(rec, preRoll, stim, null, 0, 0);
+    expect(sweepRes.ok).toBe(true);
+    expect(sweepRes.snrDb).toBeGreaterThan(25);
+
+    // Verify PDF respects 'in' distanceUnit when requested
+    const report: TuningReport = {
+      id: 'tune_in_test',
+      kind: 'tuning_report',
+      name: 'Inches Unit Test',
+      createdAt: new Date().toISOString(),
+      micName: 'Internal Mic',
+      micCalFileName: null,
+      isSplCalibrated: false,
+      hasSubwoofer: false,
+      targetCurveId: 'flat',
+      targetCurveLabel: 'Flat / Studio Reference',
+      eqPresetId: '8',
+      crossover: computeRecommendedCrossovers(false),
+      timeAlignment: {
+        method: 'acoustic',
+        channels: computeRelativeSpeakerDelays({
+          FL: { arrivalMs: 2.0, snrDb: 30, confidence: 0.9, source: 'acoustic' },
+          FR: { arrivalMs: 3.48, snrDb: 30, confidence: 0.9, source: 'acoustic' },
+        }),
+        polarityCheck: null,
+        rearEnabled: false,
+        subEnabled: false,
+        temperatureC: 20,
+      },
+      initialBeforeCurve: sweepRes.responseCurve,
+      finalAfterCurve: sweepRes.responseCurve,
+      projectedFinalCurve: sweepRes.responseCurve,
+      targetCurve: sweepRes.responseCurve,
+      finalEqBands: getDefaultEqFrequencies('8').map(freqHz => ({
+        freqHz,
+        gainDb: 0,
+      })),
+      passes: [],
+      usedActualAfterMeasurement: true,
+    };
+
+    const { rawPdfString: pdfIn } = generateTuningReportPdfBase64(report, 'in');
+    const { rawPdfString: pdfCm } = generateTuningReportPdfBase64(report, 'cm');
+    expect(pdfIn).toContain(' in\\)');
+    expect(pdfIn).not.toContain(' cm\\)');
+    expect(pdfCm).toContain(' cm\\)');
   });
 });

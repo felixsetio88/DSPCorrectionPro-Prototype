@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AppState,
   LayoutChangeEvent,
+  Platform,
   StyleSheet,
   Text,
   TextInput,
@@ -19,6 +20,7 @@ import { TopHeader } from '../components/TopHeader';
 import {
   ChevronDownIcon,
   ChevronUpIcon,
+  EditPencilIcon,
   ResetIcon,
   SlidersIcon,
   SnapshotIcon,
@@ -72,11 +74,15 @@ export const RtaScreen: React.FC = () => {
   });
 
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [sineSheetOpen, setSineSheetOpen] = useState(false);
   const [genExpanded, setGenExpanded] = useState(false);
   const [isSlidingVol, setIsSlidingVol] = useState(false);
   const [isFrozen, setIsFrozen] = useState(false);
   const [snapshotBands, setSnapshotBands] = useState<FrequencyCurvePoint[]>([]);
   const [frame, setFrame] = useState<RtaSpectrumFrame | null>(null);
+  const [isUnprocessedCapture, setIsUnprocessedCapture] = useState<boolean | null>(
+    null,
+  );
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [sineInputText, setSineInputText] = useState('1000');
   const [chartHeight, setChartHeight] = useState(250);
@@ -140,11 +146,12 @@ export const RtaScreen: React.FC = () => {
 
       try {
         setCaptureError(null);
-        await DSPAudioEngine.startLiveCapture(2048, RTA_OWNER);
+        const capInfo = await DSPAudioEngine.startLiveCapture(2048, RTA_OWNER);
         if (!active) {
           DSPAudioEngine.stopLiveCapture(RTA_OWNER);
           return;
         }
+        setIsUnprocessedCapture(Boolean(capInfo?.isUnprocessed));
 
         frameSub = DSPAudioEngine.onAudioFrame(ev => {
           if (!active || frozenRef.current) return;
@@ -259,6 +266,14 @@ export const RtaScreen: React.FC = () => {
   const handleClearPeak = () => {
     processorRef.current.clearPeakHold();
     processorRef.current.resetAveraging();
+    setFrame(prev =>
+      prev
+        ? {
+            ...prev,
+            peakHold: prev.bands.map(b => ({ ...b })),
+          }
+        : prev,
+    );
   };
 
   const formatPeakFreq = (hz: number) => {
@@ -282,8 +297,12 @@ export const RtaScreen: React.FC = () => {
       t => t.id === settings.targetOverlay,
     );
     const targetStr = targetMeta ? targetMeta.shortLabel.toUpperCase() : 'NO TARGET';
-    return `${resStr} · ${wtStr} · ${avgStr} · ${targetStr}`;
-  }, [settings]);
+    const androidSrcStr =
+      Platform.OS === 'android' && isUnprocessedCapture !== null
+        ? ` · ${isUnprocessedCapture ? 'RAW' : 'VOICE-PROC'}`
+        : '';
+    return `${resStr} · ${wtStr} · ${avgStr} · ${targetStr}${androidSrcStr}`;
+  }, [settings, isUnprocessedCapture]);
 
   const targetOverlayDropdownOptions = useMemo(
     () => [
@@ -606,72 +625,33 @@ export const RtaScreen: React.FC = () => {
             />
 
             {settings.generatorType === 'sine' ? (
-              <View style={styles.sineSection}>
-                <View style={styles.sineInputRow}>
+              <View style={styles.sineCompactRow}>
+                <Text
+                  style={[styles.microLabel, { color: colors.textMuted }]}
+                >
+                  SINE FREQUENCY
+                </Text>
+                <TouchableOpacity
+                  onPress={() => {
+                    setSineInputText(String(settings.generatorSineHz));
+                    setSineSheetOpen(true);
+                  }}
+                  activeOpacity={0.8}
+                  style={[
+                    styles.sinePillBtn,
+                    {
+                      backgroundColor: colors.surface,
+                      borderColor: colors.borderStrong,
+                    },
+                  ]}
+                >
                   <Text
-                    style={[styles.microLabel, { color: colors.textMuted }]}
+                    style={[styles.sinePillText, { color: colors.primary }]}
                   >
-                    SINE FREQUENCY (HZ)
+                    {settings.generatorSineHz} Hz
                   </Text>
-                  <TextInput
-                    value={sineInputText}
-                    onChangeText={setSineInputText}
-                    onBlur={commitSineInput}
-                    onSubmitEditing={commitSineInput}
-                    keyboardType="numeric"
-                    style={[
-                      styles.sineInput,
-                      {
-                        color: colors.text,
-                        backgroundColor: colors.surface,
-                        borderColor: colors.borderStrong,
-                      },
-                    ]}
-                  />
-                </View>
-
-                <View style={styles.sinePresetsRow}>
-                  {SINE_PRESETS_HZ.map(hz => {
-                    const active = settings.generatorSineHz === hz;
-                    return (
-                      <TouchableOpacity
-                        key={`sp-${hz}`}
-                        onPress={() => {
-                          setSineInputText(String(hz));
-                          applyGenerator(
-                            'sine',
-                            hz,
-                            settings.generatorVolume,
-                          );
-                        }}
-                        style={[
-                          styles.sineChip,
-                          {
-                            backgroundColor: active
-                              ? colors.primary
-                              : colors.surface,
-                            borderColor: active
-                              ? colors.primary
-                              : colors.border,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.sineChipText,
-                            {
-                              color: active
-                                ? colors.onPrimary
-                                : colors.textSecondary,
-                            },
-                          ]}
-                        >
-                          {hz >= 1000 ? `${hz / 1000}k` : hz}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </View>
+                  <EditPencilIcon size={12} color={colors.textMuted} />
+                </TouchableOpacity>
               </View>
             ) : null}
 
@@ -824,6 +804,95 @@ export const RtaScreen: React.FC = () => {
           modalTitle="RTA Target Curve Overlay"
         />
       </SlideUpSheet>
+
+      {/* Sine Frequency Picker Slide-Up Sheet (keeps chart uncrushed on 6.1" screens) */}
+      <SlideUpSheet
+        visible={sineSheetOpen}
+        title="Sine Generator Frequency"
+        subtitle="20 HZ – 20,000 HZ PURE TONE"
+        onClose={() => setSineSheetOpen(false)}
+        footer={
+          <TouchableOpacity
+            onPress={() => {
+              commitSineInput();
+              setSineSheetOpen(false);
+            }}
+            activeOpacity={0.85}
+            style={[styles.applyBtn, { backgroundColor: colors.primary }]}
+          >
+            <Text style={[styles.applyBtnText, { color: colors.onPrimary }]}>
+              Apply Frequency
+            </Text>
+          </TouchableOpacity>
+        }
+      >
+        <View style={styles.sineInputRow}>
+          <Text style={[styles.microLabel, { color: colors.textMuted }]}>
+            CUSTOM FREQUENCY (HZ)
+          </Text>
+          <TextInput
+            value={sineInputText}
+            onChangeText={setSineInputText}
+            onSubmitEditing={() => {
+              commitSineInput();
+              setSineSheetOpen(false);
+            }}
+            keyboardType="numeric"
+            style={[
+              styles.sineInput,
+              {
+                color: colors.text,
+                backgroundColor: colors.surfaceElevated,
+                borderColor: colors.borderStrong,
+              },
+            ]}
+          />
+        </View>
+
+        <Text
+          style={[
+            styles.sheetSectionLabel,
+            { color: colors.textMuted, marginTop: 10 },
+          ]}
+        >
+          QUICK PRESETS
+        </Text>
+        <View style={styles.sinePresetsRow}>
+          {SINE_PRESETS_HZ.map(hz => {
+            const active = settings.generatorSineHz === hz;
+            return (
+              <TouchableOpacity
+                key={`sp-${hz}`}
+                onPress={() => {
+                  setSineInputText(String(hz));
+                  applyGenerator('sine', hz, settings.generatorVolume);
+                  setSineSheetOpen(false);
+                }}
+                style={[
+                  styles.sineChip,
+                  {
+                    backgroundColor: active
+                      ? colors.primary
+                      : colors.surfaceElevated,
+                    borderColor: active ? colors.primary : colors.borderStrong,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.sineChipText,
+                    {
+                      color: active ? colors.onPrimary : colors.text,
+                    },
+                  ]}
+                >
+                  {hz >= 1000 ? `${hz / 1000} kHz` : `${hz} Hz`}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      </SlideUpSheet>
     </View>
   );
 };
@@ -975,8 +1044,25 @@ const styles = StyleSheet.create({
   genExpandedBody: {
     paddingBottom: 6,
   },
-  sineSection: {
+  sineCompactRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     marginTop: 10,
+  },
+  sinePillBtn: {
+    minHeight: 36,
+    paddingHorizontal: 12,
+    borderRadius: 18,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  sinePillText: {
+    fontFamily: FONTS.bold,
+    fontSize: 12.5,
+    fontVariant: ['tabular-nums'],
   },
   sineInputRow: {
     flexDirection: 'row',
@@ -985,32 +1071,32 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   sineInput: {
-    width: 88,
-    minHeight: 38,
-    borderRadius: 8,
+    width: 112,
+    minHeight: 44,
+    borderRadius: 10,
     borderWidth: 1,
-    paddingHorizontal: 10,
+    paddingHorizontal: 12,
     textAlign: 'center',
     fontFamily: FONTS.semiBold,
-    fontSize: 13,
+    fontSize: 14,
     fontVariant: ['tabular-nums'],
   },
   sinePresetsRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 6,
+    gap: 8,
   },
   sineChip: {
-    minHeight: 32,
-    paddingHorizontal: 9,
-    borderRadius: 8,
+    minHeight: 40,
+    paddingHorizontal: 12,
+    borderRadius: 10,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
   sineChipText: {
     fontFamily: FONTS.semiBold,
-    fontSize: 11,
+    fontSize: 12,
     fontVariant: ['tabular-nums'],
   },
   volRowHeader: {

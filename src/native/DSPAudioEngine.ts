@@ -75,11 +75,11 @@ interface NativeDSPAudioEngineSpec {
   runSynchronizedMeasurement(
     params: SynchronizedMeasurementParams,
   ): Promise<SynchronizedMeasurementRawResult>;
-  startTimingSession?(): Promise<TimingSessionInfo>;
-  runTimingMeasurementInSession?(
+  startTimingSession(): Promise<TimingSessionInfo>;
+  runTimingMeasurementInSession(
     params: SynchronizedMeasurementParams,
   ): Promise<SynchronizedMeasurementRawResult>;
-  stopTimingSession?(): Promise<boolean>;
+  stopTimingSession(): Promise<boolean>;
   pickCalibrationFile(): Promise<PickedCalibrationFile>;
   exportPdfFile(params: {
     fileName: string;
@@ -111,15 +111,15 @@ let activeGeneratorOwner: string | null = null;
 let generatorRunningNatively = false;
 let engineOpChain: Promise<any> = Promise.resolve();
 
-// Continuous Time-Alignment Session state across Front (Step 3), Rear (Step 4), and Sub (Step 5)
+// Tracks active native full-duplex Timing Session across Front (Step 3), Rear (Step 4), and Sub (Step 5)
 let timingSessionState: {
   active: boolean;
   sampleRate: number;
-  lockedHardwareLatencyMs: number | null;
+  hardwareLatencyMs: number;
 } = {
   active: false,
   sampleRate: 48000,
-  lockedHardwareLatencyMs: null,
+  hardwareLatencyMs: 0,
 };
 
 function enqueueEngineOp<T>(fn: () => Promise<T>): Promise<T> {
@@ -153,6 +153,7 @@ export const DSPAudioEngine = {
     hopSize = 2048,
   ): Promise<{ sampleRate: number; isUnprocessed: boolean }> {
     return enqueueEngineOp(async () => {
+      timingSessionState.active = false;
       const res = await requireNativeEngine().startLiveCapture(hopSize);
       activeCaptureOwner = ownerId;
       return res;
@@ -256,50 +257,32 @@ export const DSPAudioEngine = {
     timingSessionState = {
       active: false,
       sampleRate: 48000,
-      lockedHardwareLatencyMs: null,
+      hardwareLatencyMs: 0,
     };
   },
 
   /**
-   * Starts or maintains a continuous acoustic Time-Alignment session across Steps 3, 4, and 5
-   * (Front, Rear, and Sub) so sample rate and session latency baseline stay locked across pairs.
+   * Starts or maintains a persistent native full-duplex Time-Alignment session across Steps 3, 4, and 5
+   * (Front, Rear, and Sub) so hardware I/O stays continuously running on a single sample clock.
    */
   async startTimingSession(): Promise<TimingSessionInfo> {
     return enqueueEngineOp(async () => {
       const eng = requireNativeEngine();
-      if (timingSessionState.active) {
-        return {
-          sampleRate: timingSessionState.sampleRate,
-          hardwareLatencyMs: timingSessionState.lockedHardwareLatencyMs ?? 0,
-        };
-      }
-
       activeCaptureOwner = null;
       activeGeneratorOwner = null;
       generatorRunningNatively = false;
 
-      if (typeof eng.startTimingSession === 'function') {
-        const nativeInfo = await eng.startTimingSession();
-        timingSessionState = {
-          active: true,
-          sampleRate: nativeInfo.sampleRate || 48000,
-          lockedHardwareLatencyMs: nativeInfo.hardwareLatencyMs,
-        };
-        return nativeInfo;
-      }
-
-      const route = await eng.getAudioRouteInfo();
-      const sr = route?.sampleRate && route.sampleRate > 0 ? route.sampleRate : 48000;
-      const estLat =
-        (route?.hardwareInputLatencyMs ?? 0) + (route?.hardwareOutputLatencyMs ?? 0);
+      // Native startTimingSession is idempotent if the native engine is already active,
+      // and restarts cleanly if an OS interruption stopped the native engine.
+      const nativeInfo = await eng.startTimingSession();
       timingSessionState = {
         active: true,
-        sampleRate: sr,
-        lockedHardwareLatencyMs: estLat > 0 ? estLat : null,
+        sampleRate: nativeInfo.sampleRate || 48000,
+        hardwareLatencyMs: nativeInfo.hardwareLatencyMs ?? 0,
       };
       return {
-        sampleRate: sr,
-        hardwareLatencyMs: estLat,
+        sampleRate: timingSessionState.sampleRate,
+        hardwareLatencyMs: timingSessionState.hardwareLatencyMs,
       };
     });
   },
@@ -309,8 +292,8 @@ export const DSPAudioEngine = {
   },
 
   /**
-   * Runs a synchronized timing chirp/burst within the active Timing Session,
-   * preserving consistent session latency across Front, Rear, and Subwoofer steps.
+   * Runs a synchronized timing chirp/burst on the active native Timing Session stream,
+   * returning the authentic native session measurement without tearing down audio hardware.
    */
   async runTimingMeasurementInSession(
     params: SynchronizedMeasurementParams,
@@ -325,59 +308,42 @@ export const DSPAudioEngine = {
       activeGeneratorOwner = null;
       generatorRunningNatively = false;
 
+      if (!timingSessionState.active) {
+        const started = await eng.startTimingSession();
+        timingSessionState = {
+          active: true,
+          sampleRate: started.sampleRate || 48000,
+          hardwareLatencyMs: started.hardwareLatencyMs ?? 0,
+        };
+      }
+
       const fullParams: SynchronizedMeasurementParams = {
         ...params,
         preserveSessionLatency: preserve,
       };
 
-      let rawRes: SynchronizedMeasurementRawResult;
-      if (
-        timingSessionState.active &&
-        typeof eng.runTimingMeasurementInSession === 'function'
-      ) {
-        rawRes = await eng.runTimingMeasurementInSession(fullParams);
-      } else {
-        rawRes = await eng.runSynchronizedMeasurement(fullParams);
-      }
-
-      if (!timingSessionState.active) {
-        timingSessionState = {
-          active: true,
-          sampleRate: rawRes.sampleRate,
-          lockedHardwareLatencyMs: rawRes.hardwareLatencyMs,
-        };
-      } else if (timingSessionState.lockedHardwareLatencyMs === null) {
-        timingSessionState.lockedHardwareLatencyMs = rawRes.hardwareLatencyMs;
-        timingSessionState.sampleRate = rawRes.sampleRate;
-      }
-
-      if (preserve && timingSessionState.lockedHardwareLatencyMs !== null) {
-        return {
-          ...rawRes,
-          hardwareLatencyMs: timingSessionState.lockedHardwareLatencyMs,
-        };
+      const rawRes = await eng.runTimingMeasurementInSession(fullParams);
+      timingSessionState.sampleRate = rawRes.sampleRate || timingSessionState.sampleRate;
+      if (!preserve || timingSessionState.hardwareLatencyMs <= 0) {
+        timingSessionState.hardwareLatencyMs = rawRes.hardwareLatencyMs;
       }
       return rawRes;
     });
   },
 
   /**
-   * Tears down the continuous acoustic Time-Alignment session when leaving Timing steps,
+   * Tears down the continuous native full-duplex Time-Alignment session when leaving Timing steps,
    * switching to Manual Distance mode, or blurring the Setup screen.
    */
   async stopTimingSession(): Promise<boolean> {
     return enqueueEngineOp(async () => {
-      const wasActive = timingSessionState.active;
       timingSessionState = {
         active: false,
         sampleRate: 48000,
-        lockedHardwareLatencyMs: null,
+        hardwareLatencyMs: 0,
       };
       if (!NativeEngine) return false;
-      if (wasActive && typeof NativeEngine.stopTimingSession === 'function') {
-        return NativeEngine.stopTimingSession();
-      }
-      return wasActive;
+      return NativeEngine.stopTimingSession();
     });
   },
 
@@ -388,6 +354,7 @@ export const DSPAudioEngine = {
       activeCaptureOwner = null;
       activeGeneratorOwner = null;
       generatorRunningNatively = false;
+      timingSessionState.active = false;
       return requireNativeEngine().runSynchronizedMeasurement(params);
     });
   },

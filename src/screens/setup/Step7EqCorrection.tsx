@@ -25,6 +25,7 @@ import {
   HairlineDivider,
   SetupStickyFooter,
 } from './SetupSharedUI';
+import { resolveEqAfterCurveState } from './types';
 
 interface Step7EqCorrectionProps {
   eqPasses: EqPassRecord[];
@@ -59,15 +60,11 @@ export const Step7EqCorrection: React.FC<Step7EqCorrectionProps> = ({
   const firstPass = hasPasses ? eqPasses[0] : null;
   const latestPass = hasPasses ? eqPasses[eqPasses.length - 1] : null;
 
-  // Determine whether we are displaying an actual post-EQ acoustic measurement or Pass 1's projection
-  const hasActualAfter = Boolean(verifyAfterCurve || eqPasses.length >= 2);
-  const afterCurvePoints: FrequencyCurvePoint[] = verifyAfterCurve
-    ? verifyAfterCurve
-    : eqPasses.length >= 2 && latestPass
-    ? latestPass.measuredCurve
-    : latestPass
-    ? latestPass.projectedAfterCurve
-    : [];
+  const {
+    usedActualAfterMeasurement: hasActualAfter,
+    afterCurve: afterCurvePoints,
+    afterLabel,
+  } = resolveEqAfterCurveState(eqPasses, verifyAfterCurve);
 
   const series: ChartSeries[] =
     firstPass && latestPass
@@ -81,7 +78,7 @@ export const Step7EqCorrection: React.FC<Step7EqCorrectionProps> = ({
           },
           {
             id: 'after',
-            label: hasActualAfter ? 'Actual After' : 'Projected After',
+            label: afterLabel,
             color: colors.chartAfter,
             points: afterCurvePoints,
             strokeWidth: 2.2,
@@ -204,27 +201,44 @@ export const Step7EqCorrection: React.FC<Step7EqCorrectionProps> = ({
             <EqBandGrid bands={latestPass.cumulativeBands} variant="cards" />
 
             <Text style={[styles.passHintText, { color: colors.textMuted }]}>
-              {latestPass.passNumber < 3
+              {hasActualAfter
+                ? 'Verified Actual After curve matches your applied head-unit EQ. Tap Finish to save report.'
+                : latestPass.passNumber < 3
                 ? `Enter these ${latestPass.cumulativeBands.length} values on your head unit, then tap Re-Measure for Pass ${
                     latestPass.passNumber + 1
-                  } verification & fine-tuning, or tap Finish.`
-                : verifyAfterCurve
-                ? 'Pass 3 verified with actual post-EQ cabin measurement. Tap Finish to save report.'
+                  } fine-tuning, Verify Actual After, or Finish.`
                 : 'Final Pass 3 computed. Apply values on head unit and tap Re-Measure to verify Actual After, or tap Finish.'}
             </Text>
 
-            <TouchableOpacity
-              onPress={onBack}
-              disabled={sweepBusy}
-              style={styles.backToTaLink}
-            >
-              <ArrowLeftIcon size={13} color={colors.textMuted} />
-              <Text
-                style={[styles.backToTaText, { color: colors.textMuted }]}
+            <View style={styles.secondaryLinksRow}>
+              <TouchableOpacity
+                onPress={onBack}
+                disabled={sweepBusy}
+                style={styles.backToTaLink}
               >
-                Back to Cabin Timing Review
-              </Text>
-            </TouchableOpacity>
+                <ArrowLeftIcon size={13} color={colors.textMuted} />
+                <Text
+                  style={[styles.backToTaText, { color: colors.textMuted }]}
+                >
+                  Cabin Timing
+                </Text>
+              </TouchableOpacity>
+
+              {!hasActualAfter && latestPass.passNumber < 3 ? (
+                <TouchableOpacity
+                  onPress={onRunVerifySweep}
+                  disabled={sweepBusy}
+                  style={styles.backToTaLink}
+                >
+                  <WaveformIcon size={13} color={colors.emerald} />
+                  <Text
+                    style={[styles.backToTaText, { color: colors.emerald }]}
+                  >
+                    Verify Actual After
+                  </Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
           </>
         ) : null}
       </ScrollView>
@@ -339,13 +353,17 @@ const styles = StyleSheet.create({
     lineHeight: 17,
     marginTop: 12,
   },
+  secondaryLinksRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 8,
+  },
   backToTaLink: {
     minHeight: 38,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    marginTop: 8,
-    alignSelf: 'flex-start',
   },
   backToTaText: {
     fontFamily: FONTS.medium,

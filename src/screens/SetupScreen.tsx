@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Alert, StyleSheet, Text, View } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
 import { TopHeader } from '../components/TopHeader';
 import { useApp } from '../context/AppContext';
@@ -61,6 +61,7 @@ import { Step8FinalReport } from './setup/Step8FinalReport';
 import {
   getSetupStepSequence,
   isTimingCaptureStep,
+  resolveEqAfterCurveState,
   SetupStepId,
 } from './setup/types';
 
@@ -802,12 +803,10 @@ export const SetupScreen: React.FC = () => {
       TARGET_CURVE_OPTIONS.find(t => t.id === targetCurveId) ??
       TARGET_CURVE_OPTIONS[0];
 
-    const hasActualAfter = Boolean(verifyAfterCurve || eqPasses.length >= 2);
-    const actualOrProjectedAfter = verifyAfterCurve
-      ? verifyAfterCurve
-      : eqPasses.length >= 2
-      ? lastPass.measuredCurve
-      : lastPass.projectedAfterCurve;
+    const {
+      usedActualAfterMeasurement: hasActualAfter,
+      afterCurve: actualOrProjectedAfter,
+    } = resolveEqAfterCurveState(eqPasses, verifyAfterCurve);
 
     const now = new Date();
     const defaultName = `Car DSP Tune — ${targetMeta.shortLabel}`;
@@ -875,7 +874,10 @@ export const SetupScreen: React.FC = () => {
     }
 
     try {
-      const { pdfBase64 } = generateTuningReportPdfBase64(activeReport);
+      const { pdfBase64 } = generateTuningReportPdfBase64(
+        activeReport,
+        preferences.distanceUnit,
+      );
       const res = await DSPAudioEngine.exportPdfFile({
         fileName: `${activeReport.name}.pdf`,
         pdfBase64,
@@ -960,6 +962,7 @@ export const SetupScreen: React.FC = () => {
       {stepId === 'report' ? (
         <TopHeader
           title="Final Report"
+          hideMicPill
           rightAction={
             <View
               style={[

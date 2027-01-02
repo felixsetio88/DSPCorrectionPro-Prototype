@@ -1,9 +1,17 @@
 import { encodeUint8ToBase64 } from '../dsp/fft';
 import {
+  DistanceUnit,
   FrequencyCurvePoint,
   SpeakerChannelId,
   TuningReport,
 } from '../types';
+
+function formatPdfDistance(cm: number, unit: DistanceUnit): string {
+  if (unit === 'in') {
+    return `${(cm / 2.54).toFixed(1)} in`;
+  }
+  return `${cm.toFixed(1)} cm`;
+}
 
 function escapePdfText(text: string): string {
   return text
@@ -196,7 +204,10 @@ function drawFrequencyChartOnPdf(
  * Generates an authentic, multi-section ISO-32000 PDF 1.4 tuning report from real measured data
  * and returns Base64-encoded PDF bytes.
  */
-export function generateTuningReportPdfBase64(report: TuningReport): {
+export function generateTuningReportPdfBase64(
+  report: TuningReport,
+  distanceUnit: DistanceUnit = 'cm',
+): {
   pdfBase64: string;
   rawPdfString: string;
 } {
@@ -339,7 +350,10 @@ export function generateTuningReportPdfBase64(report: TuningReport): {
     p1.text(channelNames[ch], 316, taRowY, 8.8, true);
     p1.setFillRgb(0.05, 0.45, 0.34);
     p1.text(
-      `+${m.delayToAddMs.toFixed(2)} ms  (${m.delayToAddCm.toFixed(1)} cm)`,
+      `+${m.delayToAddMs.toFixed(2)} ms  (${formatPdfDistance(
+        m.delayToAddCm,
+        distanceUnit,
+      )})`,
       425,
       taRowY,
       8.8,

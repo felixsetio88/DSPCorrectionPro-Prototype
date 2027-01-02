@@ -7,6 +7,14 @@ const resolutionDenominator: Record<Exclude<OctaveResolution, 'raw'>, number> = 
   '1/24': 24,
 };
 
+/**
+ * Equivalent Noise Bandwidth (ENBW) in bins of the Hann window used in
+ * computeSingleSidedPowerSpectrum(). Because powerBins[k] is normalized by coherent
+ * gain (CG = 0.5, CG^2 = 0.25) rather than incoherent window power (3/8 = 0.375),
+ * each bin carries 0.375 / 0.25 = 1.5 bins of broadband noise bandwidth.
+ */
+const HANN_ENBW_BINS = 1.5;
+
 const bandCenterCache = new Map<string, Float64Array>();
 
 /**
@@ -39,27 +47,82 @@ export function getFractionalOctaveCenters(
 }
 
 /**
- * Linear interpolation of narrowband power spectrum at arbitrary frequency fHz.
+ * Linear interpolation of narrowband power spectrum at continuous bin index u = fHz / binWidthHz.
  */
-function interpolatePowerAtFreq(
+function interpolatePowerAtBin(
   powerBins: Float64Array,
-  binWidthHz: number,
-  fHz: number,
+  u: number,
 ): number {
-  const exactBin = fHz / binWidthHz;
-  const i0 = Math.max(1, Math.min(powerBins.length - 1, Math.floor(exactBin)));
-  const i1 = Math.min(powerBins.length - 1, i0 + 1);
-  const frac = Math.max(0, Math.min(1, exactBin - i0));
+  const maxBin = powerBins.length - 1;
+  if (maxBin <= 0) return 0;
+  const clamped = Math.max(1, Math.min(maxBin, u));
+  const i0 = Math.floor(clamped);
+  const i1 = Math.min(maxBin, i0 + 1);
+  const frac = clamped - i0;
   return powerBins[i0] * (1 - frac) + powerBins[i1] * frac;
+}
+
+/**
+ * Exact piecewise-linear integral of powerBins(u) over continuous bin range [uLow, uHigh].
+ * Seamless across sub-bin (< 1 FFT bin at low frequencies in 1/12 & 1/24 oct) and multi-bin
+ * high-frequency bands with zero branch discontinuity.
+ */
+function integrateSpectrumOverBins(
+  powerBins: Float64Array,
+  uLow: number,
+  uHigh: number,
+): number {
+  const maxBin = powerBins.length - 1;
+  if (maxBin < 1 || uHigh <= uLow) return 0;
+
+  const a = Math.max(1, Math.min(maxBin, uLow));
+  const b = Math.max(a, Math.min(maxBin, uHigh));
+  if (b <= a) {
+    return interpolatePowerAtBin(powerBins, a) * Math.max(0, uHigh - uLow);
+  }
+
+  if (Math.floor(a) === Math.floor(b)) {
+    return (
+      0.5 *
+      (interpolatePowerAtBin(powerBins, a) +
+        interpolatePowerAtBin(powerBins, b)) *
+      (b - a)
+    );
+  }
+
+  const kFirst = Math.ceil(a);
+  const kLast = Math.floor(b);
+  let integral = 0;
+
+  if (kFirst > a) {
+    integral +=
+      0.5 *
+      (interpolatePowerAtBin(powerBins, a) + powerBins[kFirst]) *
+      (kFirst - a);
+  }
+
+  for (let k = kFirst; k < kLast; k++) {
+    integral += 0.5 * (powerBins[k] + powerBins[k + 1]);
+  }
+
+  if (b > kLast) {
+    integral +=
+      0.5 *
+      (powerBins[kLast] + interpolatePowerAtBin(powerBins, b)) *
+      (b - kLast);
+  }
+
+  return integral;
 }
 
 /**
  * Aggregates a single-sided FFT power spectrum into fractional-octave bands (1/3, 1/6, 1/12, 1/24)
  * or log-thinned Raw narrowband bins across 20 Hz - 20 kHz.
  *
- * Uses proportional-bandwidth mean power density scaled so a flat white/pink spectrum or pure tone
- * yields consistent dB readings across resolutions, and smoothly interpolates low-frequency bins
- * when FFT bin width exceeds fractional band width.
+ * Divides integrated coherent-gain bin power by the Hann window ENBW (1.5) and scales
+ * proportionally by true fractional-octave bandwidth (including sub-bin low-frequency bands),
+ * so pink noise renders flat across 1/3, 1/6, 1/12, and 1/24 octave resolutions while pure tones
+ * preserve accurate RMS level.
  */
 export function aggregateSpectrumToOctaveBands(
   powerBins: Float64Array,
@@ -104,36 +167,28 @@ export function aggregateSpectrumToOctaveBands(
   const halfBandFactor = Math.pow(2, 1 / (2 * b));
   const centers = getFractionalOctaveCenters(resolution, minHz, nyquist);
   const outPower = new Float64Array(centers.length);
+  const maxBin = powerBins.length - 1;
 
   for (let i = 0; i < centers.length; i++) {
     const fc = centers[i];
-    const fLow = fc / halfBandFactor;
-    const fHigh = Math.min(nyquist, fc * halfBandFactor);
+    const idealLowHz = fc / halfBandFactor;
+    const idealHighHz = fc * halfBandFactor;
+    const clampedLowHz = Math.max(binWidthHz, idealLowHz);
+    const clampedHighHz = Math.min(nyquist, Math.min(maxBin * binWidthHz, idealHighHz));
 
-    const kLow = Math.max(1, Math.ceil(fLow / binWidthHz));
-    const kHigh = Math.min(powerBins.length - 1, Math.floor(fHigh / binWidthHz));
+    const uLow = clampedLowHz / binWidthHz;
+    const uHigh = clampedHighHz / binWidthHz;
+    const idealSpanBins = (idealHighHz - idealLowHz) / binWidthHz;
+    const clampedSpanBins = uHigh - uLow;
 
-    if (kHigh >= kLow + 1) {
-      // Sum power in band for RTA band-SPL accuracy (summing tonal/pink-noise energy per band)
-      // Wait: for RTA pink-noise flatness, summing power across proportional bandwidth makes pink noise flat!
-      // Let's sum power across the exact fractional bandwidth (integral of PSD * df):
-      // powerBins[k] is power per bin (width = binWidthHz), so total band power = sum(powerBins[k]) * (bandwidth_correction)
-      let sum = 0;
-      for (let k = kLow; k <= kHigh; k++) {
-        sum += powerBins[k];
-      }
-      const coveredBins = kHigh - kLow + 1;
-      const exactBandBins = Math.max(1.0, (fHigh - fLow) / binWidthHz);
-      outPower[i] = (sum / coveredBins) * exactBandBins;
+    if (clampedSpanBins > 1e-6) {
+      const rawIntegral = integrateSpectrumOverBins(powerBins, uLow, uHigh);
+      // Compensate only if band clipped against Nyquist or bin 1 boundary
+      const boundaryCompensation = idealSpanBins / clampedSpanBins;
+      outPower[i] = (rawIntegral * boundaryCompensation) / HANN_ENBW_BINS;
     } else {
-      // Sub-bin fractional bandwidth at low frequencies: sample 3 points across [fLow, fHigh]
-      const pLow = interpolatePowerAtFreq(powerBins, binWidthHz, fLow);
-      const pMid = interpolatePowerAtFreq(powerBins, binWidthHz, fc);
-      const pHigh = interpolatePowerAtFreq(powerBins, binWidthHz, fHigh);
-      const avgBinPower = 0.25 * pLow + 0.5 * pMid + 0.25 * pHigh;
-      const exactBandBins = Math.min(1.0, Math.max(0.25, (fHigh - fLow) / binWidthHz));
-      // Keep pure-tone & broadband continuity with higher bins
-      outPower[i] = avgBinPower * Math.max(1.0, exactBandBins);
+      const pCenter = interpolatePowerAtBin(powerBins, fc / binWidthHz);
+      outPower[i] = (pCenter * idealSpanBins) / HANN_ENBW_BINS;
     }
   }
 
